@@ -638,6 +638,8 @@ def test_entry_failure_reasons_agree_across_dashboard_reports():
     )
 
     failures = [
+        "MirrorQuoteRiskExceeded: Current quote exceeds frozen mirrored stop risk",
+        "EntryPreflightError: Market is outside the mirrored protection range",
         "existing strategy owns the symbol and risk budget exhausted",
         "existing strategy owns the symbol",
         "stale request",
@@ -699,7 +701,15 @@ def test_entry_failure_reasons_agree_across_dashboard_reports():
     outcomes = summarize_intent_outcomes({"FAILED": len(failures)}, failures)
     totals = analytics["totals"]
     assert totals["failed_by_reason"] == outcomes["failed_by_reason"]
-    assert all(count == 1 for count in totals["failed_by_reason"].values())
+    counts = totals["failed_by_reason"]
+    assert counts["risk_budget_guard"] == 2
+    assert counts["protection_range_guard"] == counts["exchange_or_other"] == 1
+    assert "MirrorQuoteRiskExceeded" not in json.dumps(feed)
+    legacy = json.loads(json.dumps(feed))["channel_analytics"]
+    for row in [legacy["totals"], *legacy["rows"]]:
+        reasons = row["failed_by_reason"]
+        reasons["exchange_or_other"] += reasons.pop("protection_range_guard")
+    validate_public_feed({**feed, "channel_analytics": legacy})
     assert totals["unresolved_intents"] == {
         "pending": 1,
         "executing": 1,

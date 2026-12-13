@@ -382,6 +382,7 @@ def _is_entry_order(order: Mapping[str, object]) -> bool:
 
 
 ENTRY_FAILURE_REASONS: tuple[str, ...] = (
+    "protection_range_guard",
     "risk_budget_guard",
     "ownership_guard",
     "stale_request",
@@ -393,6 +394,10 @@ ENTRY_FAILURE_REASONS: tuple[str, ...] = (
 
 def _entry_failure_reason(error: str) -> str:
     normalized = error.lower()
+    if "current quote exceeds frozen mirrored stop risk" in normalized:
+        return "risk_budget_guard"
+    if "market is outside the mirrored protection range" in normalized:
+        return "protection_range_guard"
     if "market moved enough" in normalized or "risk budget" in normalized:
         return "risk_budget_guard"
     if "existing strategy owns" in normalized:

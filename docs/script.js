@@ -51,6 +51,7 @@ async function hydrateLiveData() {
       const reasons = outcomes.failed_by_reason;
       const safetyStops =
         reasons.risk_budget_guard +
+        (reasons.protection_range_guard ?? 0) +
         reasons.ownership_guard +
         reasons.minimum_order_guard;
       const otherErrors = reasons.exchange_or_other + reasons.uncategorized;
@@ -252,6 +253,7 @@ function renderTradeHistory(data, refreshFailed = false) {
         ? [
             ["ownership", reasons.ownership_guard],
             ["risk budget", reasons.risk_budget_guard],
+            ["mirror protection range", reasons.protection_range_guard],
             ["stale", reasons.stale_request],
             ["minimum order", reasons.minimum_order_guard],
             ["exchange / other", reasons.exchange_or_other],
