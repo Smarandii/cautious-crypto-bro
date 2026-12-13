@@ -3,10 +3,10 @@
 FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim@sha256:e5b65587bce7de595f299855d7385fe7fca39b8a74baa261ba1b7147afa78e58 AS uv
 
 FROM python:3.12-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df AS os
-# The pinned image can lag security fixes for OpenSSL and APT.
+# The pinned image can lag security fixes for installed OS packages.
 # Disable download retries while bootstrapping past CVE-2026-109518.
 RUN apt-get -o Acquire::Retries=0 update \
-    && apt-get -o Acquire::Retries=0 install -y --no-install-recommends --only-upgrade apt libapt-pkg6.0 libssl3 openssl \
+    && apt-get -o Acquire::Retries=0 upgrade -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=uv /usr/local/bin/uv /usr/local/bin/uvx /usr/local/bin/
 ENV UV_TOOL_BIN_DIR=/usr/local/bin
