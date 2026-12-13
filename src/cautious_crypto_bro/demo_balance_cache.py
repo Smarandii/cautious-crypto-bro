@@ -184,6 +184,10 @@ def _fetch_reconciled_wallet_history(
         try:
             return fetch_daily_wallet_history(client)
         except ValueError as exc:
+            if str(exc) == "Demo ledger cash-balance chain is incomplete":
+                # Older gaps must not freeze independently verified recent days.
+                # The shorter capture keeps every validation and wallet anchor.
+                return fetch_daily_wallet_history(client, lookback_days=7)
             if str(exc) not in _TRANSIENT_LEDGER_LAG_ERRORS or index >= len(
                 retry_delays
             ):

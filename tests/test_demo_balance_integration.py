@@ -542,3 +542,40 @@ def test_collect_balance_feed_retries_transient_funding_index_lag(
     )
     assert failed["refresh_failed"] is True
     assert delays == [2.0, 5.0]
+
+
+@pytest.mark.parametrize("recent_gap", [False, True])
+def test_collector_recovers_only_independently_reconciled_recent_history(
+    tmp_path, recent_gap
+):
+    rows = history()
+    rows[3]["cashBalance"] = "1595"  # An older missing cash transition.
+    rows.append(event("recent", "2026-10-30T12:00:00+00:00", "1500", "0"))
+    if recent_gap:
+        rows.append(event("recent-gap", "2026-10-31T12:00:00+00:00", "1600", "-100"))
+    exchange = LedgerHTTP(rows)
+    client = BybitClient(DEMO_BASE_URL, "invented-key", "invented-secret")
+    client._http_client.close()
+    client._http_client = httpx.Client(
+        base_url=DEMO_BASE_URL, transport=httpx.MockTransport(exchange.handle)
+    )
+    try:
+        feed = balance_cache.collect_balance_feed(
+            client,
+            tmp_path / balance_cache.BALANCE_CACHE_FILENAME,
+            api_key="invented-key",
+            database_path=tmp_path / "state.db",
+        )
+    finally:
+        client.close()
+    assert feed["refresh_failed"] is recent_gap
+    assert exchange.wallet_reads == 4  # One full attempt, one bounded fallback.
+    if recent_gap:
+        assert feed["history"] is None
+    else:
+        days = {day["date"]: day for day in feed["history"]["days"]}
+        assert days["2026-10-27"]["balance"] is None
+        assert days["2026-10-30"]["balance"] == "1500"
+        assert days["2026-11-02"]["complete"]
+        assert not days["2026-11-03"]["complete"]
+        validate_balance_history(feed["history"])

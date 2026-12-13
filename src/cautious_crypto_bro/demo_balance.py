@@ -250,20 +250,22 @@ def _wallet(response: dict) -> str:
     return str(_decimal(usdt[0]["walletBalance"]))
 
 
-def fetch_daily_wallet_history(client: BybitClient) -> dict:
+def fetch_daily_wallet_history(client: BybitClient, *, lookback_days: int = 30) -> dict:
     """Read all categories/pages, then verify an unchanged account anchor.
 
     A changing wallet, reset gap, unsupported currency or missing page makes this
     attempt unavailable. The publisher should retain its last verified series
     with its original timestamp rather than publish a convincing false curve.
     """
+    if not 1 <= lookback_days <= 30:
+        raise ValueError("Invalid Demo wallet lookback")
     first = client.private_get("/v5/account/wallet-balance", {"accountType": "UNIFIED"})
     balance = _wallet(first)
     timestamp = first.get("time")
     if type(timestamp) is not int or timestamp <= 0:
         raise ValueError("Demo wallet capture time is unavailable")
     as_of = datetime.fromtimestamp(timestamp / 1000, UTC)
-    start = (as_of - timedelta(days=30)).replace(
+    start = (as_of - timedelta(days=lookback_days)).replace(
         hour=0, minute=0, second=0, microsecond=0
     )
     start_ms = int(start.timestamp() * 1000)
