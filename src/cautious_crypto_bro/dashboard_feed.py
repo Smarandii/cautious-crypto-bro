@@ -383,7 +383,10 @@ def _validate_unresolved_entry_counts(summary: dict) -> None:
 
 
 def _validate_entry_failure_counts(value: object, failed_intents: int) -> None:
-    counts = _fields(value, ENTRY_FAILURE_REASONS)
+    fields = ENTRY_FAILURE_REASONS
+    if isinstance(value, dict) and "protection_range_guard" not in value:
+        fields = tuple(key for key in fields if key != "protection_range_guard")
+    counts = _fields(value, fields)
     if any(type(count) is not int or count < 0 for count in counts.values()):
         raise ValueError("Invalid public entry failure reason count")
     if sum(counts.values()) != failed_intents:

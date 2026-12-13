@@ -30,6 +30,7 @@ def test_intent_outcomes_separate_safety_stops_from_other_failures() -> None:
         "pending": 0,
         "failed_by_reason": {
             "risk_budget_guard": 1,
+            "protection_range_guard": 0,
             "ownership_guard": 1,
             "stale_request": 1,
             "minimum_order_guard": 1,
