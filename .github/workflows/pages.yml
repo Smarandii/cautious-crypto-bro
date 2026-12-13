@@ -32,7 +32,7 @@ jobs:
 
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deployment.outputs.page_url || steps.deployment_retry.outputs.page_url }}
 
     permissions:
       actions: read
@@ -46,6 +46,15 @@ jobs:
 
       - name: Configure Pages
         id: pages
+        continue-on-error: true
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+
+      - name: Back off after Pages configuration failure
+        if: steps.pages.outcome == 'failure'
+        run: sleep 15
+
+      - name: Retry Pages configuration
+        if: steps.pages.outcome == 'failure'
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
 
       - name: Install validated public trade feed
@@ -83,6 +92,19 @@ jobs:
 
       - name: Deploy
         id: deployment
+        continue-on-error: true
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        with:
+          artifact_name: ${{ env.PAGES_ARTIFACT_NAME }}
+
+      - name: Back off after Pages deployment failure
+        if: steps.deployment.outcome == 'failure'
+        run: sleep 15
+
+      # Use the same verified artifact. The final attempt must fail normally.
+      - name: Retry Pages deployment
+        id: deployment_retry
+        if: steps.deployment.outcome == 'failure'
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
         with:
           artifact_name: ${{ env.PAGES_ARTIFACT_NAME }}
