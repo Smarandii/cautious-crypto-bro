@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
 import pytest
-from aiogram.types import Chat, Message, Update, User
+from aiogram.types import BotFullInfo, Chat, Message, Update, User
 from test_manual_lifecycle_smoke import TelegramTransport
 
 from cautious_crypto_bro.approval_bot import ApprovalBot
@@ -44,7 +44,24 @@ async def dispatch(bot, text, *, user=42, chat=-100123):
         text=text,
     )
     sender = AsyncMock()
-    identity = User(id=123456, is_bot=True, first_name="Review", username="ReviewBot")
+    identity = BotFullInfo(
+        id=123456,
+        is_bot=True,
+        first_name="Review",
+        username="ReviewBot",
+        can_join_groups=True,
+        can_read_all_group_messages=False,
+        supports_guest_queries=False,
+        supports_inline_queries=False,
+        needs_inline_query_location=False,
+        can_connect_to_business=False,
+        has_main_web_app=False,
+        has_topics_enabled=False,
+        allows_users_to_create_topics=False,
+        has_topic_sidebar=False,
+        can_manage_bots=False,
+        supports_join_request_queries=False,
+    )
     with (
         patch.object(bot._bot, "send_message", new=sender),
         patch.object(bot._bot, "me", new=AsyncMock(return_value=identity)),
