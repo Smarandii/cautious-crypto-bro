@@ -34,6 +34,15 @@ support prevent an operation; prose links are fallback context, not a claim that
 a native relationship or project update succeeded.
 
 Use annotated version tags and GitHub releases for verified delivery checkpoints.
+Before each release, apply the requested
+[prune-tests skill](https://github.com/caldoai/skills/blob/main/skills/prune-tests/SKILL.md)
+to the test suite. Review what intended behavior each test protects; remove or
+rewrite duplicate, vacuous, past-only or implementation-coupled tests with
+behavioral evidence. Preserve meaningful regression and integration coverage.
+Record the review scope, findings and validation before publishing the release
+tag. A mechanical duplicate scan or test-count reduction alone does not prove
+that this review is complete. Do not delete tests merely to meet a pruning quota.
+
 Inspect existing versions, tags and releases first; keep `pyproject.toml`, `uv.lock`
 and the tagged `CHANGELOG.md` section consistent. Never move or overwrite a
 published version tag. After CI passes, merge, deploy locally and verify the exact
