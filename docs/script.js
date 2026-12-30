@@ -130,9 +130,11 @@ function renderTradeHistory(data, refreshFailed = false) {
   const formatters = {};
   const number = (value, digits = 2) => {
     if (!Number.isFinite(value)) return "Unknown";
-    formatters[digits] ??= new Intl.NumberFormat("en-US", {
-      maximumFractionDigits: digits,
-    });
+    if (!formatters[digits]) {
+      formatters[digits] = new Intl.NumberFormat("en-US", {
+        maximumFractionDigits: digits,
+      });
+    }
     return formatters[digits].format(value);
   };
   const settings = add("dl", "");

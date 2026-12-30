@@ -31,9 +31,11 @@ function renderDailyBalance(feed, refreshFailed = false) {
   };
   const formatters = {};
   const number = (value, digits = 2) => {
-    formatters[digits] ??= new Intl.NumberFormat("en-US", {
-      maximumFractionDigits: digits,
-    });
+    if (!formatters[digits]) {
+      formatters[digits] = new Intl.NumberFormat("en-US", {
+        maximumFractionDigits: digits,
+      });
+    }
     return formatters[digits].format(Number(value));
   };
   const signed = (value) =>
