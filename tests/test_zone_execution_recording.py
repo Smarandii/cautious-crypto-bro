@@ -6,6 +6,7 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal as D
 
+import aiosqlite
 import pytest
 from fakes import FakeAccountGateway
 from test_zone_ledger_integration import zones
@@ -350,6 +351,58 @@ def test_direction_conflict_halts_the_group_without_losing_evidence(tmp_path) ->
         await third.reconcile_once()
         final = await _recorded_rows(store, group_id)
         assert [row.execution_id for row in final] == ["exec-ok"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["conflicting-id", "cancel"])
+def test_group_replay_rolls_back_partial_fills_and_retries(
+    tmp_path, monkeypatch, failure
+):
+    async def run():
+        database = tmp_path / "partial.sqlite3"
+        store, group, plans = await zones(database)
+        await _bind_entries(store, group, plans)
+        order = f"id-{plans[0].intent_id.hex[:6]}-e1"
+        timestamp = int(datetime.now(UTC).timestamp() * 1000) - 1000
+        first = _row("a", order, "Buy", "0.1", "0", "100", timestamp)
+        second = _row("b", order, "Buy", "0.2", "0", "100", timestamp)
+        gateway = RecordingGateway([first, second])
+        supervisor = _supervisor(store, gateway)
+
+        if failure == "conflicting-id":
+            gateway.execution_rows["BTCUSDT"].append({**second, "execQty": "0.3"})
+            await supervisor.reconcile_once()
+        else:
+            execute = aiosqlite.Connection.execute
+
+            async def interrupt_second_insert(db, sql, *args):
+                result = await execute(db, sql, *args)
+                if "INSERT INTO zone_executions" in sql and args[0][0] == "b":
+                    raise asyncio.CancelledError
+                return result
+
+            with monkeypatch.context() as patch:
+                patch.setattr(aiosqlite.Connection, "execute", interrupt_second_insert)
+                with pytest.raises(asyncio.CancelledError):
+                    await supervisor.reconcile_once()
+
+        assert await _recorded_rows(store, group) == []
+        with closing(sqlite3.connect(database)) as db:
+            error, completed = db.execute(
+                "SELECT last_error,completed_end_ms FROM zone_history_queries WHERE lane='recent'"
+            ).fetchone()
+            assert completed is None
+            if failure == "conflicting-id":
+                assert "identity conflicts" in error
+
+        gateway.execution_rows["BTCUSDT"] = [second, first, first]
+        _make_replay_due(store)
+        restarted = IntentStore(database)
+        await _supervisor(restarted, gateway).reconcile_once()
+        rows = await _recorded_rows(restarted, group)
+        assert sorted(row.execution_id for row in rows) == ["a", "b"]
+        assert sum(row.quantity for row in rows) == D("0.3")
 
     asyncio.run(run())
 
