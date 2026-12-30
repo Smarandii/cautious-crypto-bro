@@ -277,6 +277,88 @@ def test_reconcile_attributes_by_closing_order_and_ignores_probe_closes(
     assert new["net_pnl"] == 36
 
 
+def _reconcile_windows(tmp_path, entries, closes, settlements=()):
+    intents = []
+    fills = []
+    for i, (name, symbol, side, start, closer) in enumerate(entries):
+        order_id = f"entry-{i}"
+        intents.append(
+            {
+                "intent_id": name,
+                "entry_order_ids": [order_id],
+                "intent": {"symbol": symbol, "side": side, "stop_loss": "90"},
+                "bybit": {"plan_executions": [{"orderId": closer}]},
+            }
+        )
+        fills.append(
+            {
+                "execType": "Trade",
+                "orderId": order_id,
+                "execTime": start,
+                "execQty": "2",
+                "execPrice": "100",
+            }
+        )
+    bundle = tmp_path / "windows.zip"
+    with zipfile.ZipFile(bundle, "w") as archive:
+        _write_jsonl(archive, "analysis/trade_lineage.jsonl", [{"intents": intents}])
+        _write_jsonl(archive, "bybit/executions.jsonl", fills)
+        _write_jsonl(archive, "bybit/closed_pnl.jsonl", closes)
+        _write_jsonl(archive, "bybit/transaction_log.jsonl", settlements)
+    return analyzer.reconcile(bundle)
+
+
+def test_reconcile_repeated_starts_and_out_of_order_closes(tmp_path) -> None:
+    entries = [
+        ("empty", "AUSDT", "LONG", 2000, None),
+        ("first", "AUSDT", "LONG", 1000, "late-close"),
+        ("last", "AUSDT", "SHORT", 2000, None),
+    ]
+    close = {"symbol": "AUSDT", "side": "Sell", "closedSize": "1"}
+    closes = [
+        close | {"updatedTime": 2500, "orderId": "late-close", "closedPnl": "3"},
+        close | {"updatedTime": 2000, "closedPnl": "wrong side"},
+        close | {"updatedTime": 999, "closedPnl": "before entry"},
+        close
+        | {"updatedTime": 2000, "side": "Buy", "closedSize": "2", "closedPnl": "5"},
+        close | {"createdTime": 1999, "closedPnl": "-1"},
+    ]
+    settlements = [
+        {"type": "SETTLEMENT", "symbol": "AUSDT", "transactionTime": t, "funding": f}
+        for t, f in [
+            (2001, "after close"),
+            (2000, 7),
+            (999, "early"),
+            (1999, 2),
+            (1000, 1),
+        ]
+    ]
+    positions = _reconcile_windows(tmp_path, entries, closes, settlements)
+    assert [
+        (p["intent_id"], p["pnl_rows"], p["net_pnl"], p["funding"]) for p in positions
+    ] == [("first", 2, 2, 3), ("empty", 0, 0, 0), ("last", 1, 5, 7)]
+
+
+def test_reconcile_owner_must_be_unique_for_the_symbol_and_side(tmp_path) -> None:
+    entries = [
+        ("same", "AUSDT", "LONG", 1000, "exit"),
+        ("same", "AUSDT", "LONG", 2000, None),
+        ("same", "AUSDT", "SHORT", 3000, None),
+        ("same", "BUSDT", "LONG", 4000, None),
+        ("current", "AUSDT", "LONG", 5000, None),
+        ("same", "AUSDT", {"bad": "side"}, 7000, None),
+    ]
+    close = {"orderId": "exit", "side": "Sell", "symbol": "AUSDT", "updatedTime": 5000}
+    closes = [
+        close | {"closedPnl": "1"},  # Two matching owners, fall back to current.
+        close | {"closedPnl": "2", "side": "Buy"},
+        close | {"closedPnl": "3", "symbol": "BUSDT", "updatedTime": 1},
+    ]
+
+    positions = _reconcile_windows(tmp_path, entries, closes)
+    assert [p["net_pnl"] for p in positions] == [0, 0, 2, 3, 1, 0]
+
+
 def test_reconcile_uses_the_bundle_probe_list_for_shared_link_shapes(
     tmp_path,
 ) -> None:
