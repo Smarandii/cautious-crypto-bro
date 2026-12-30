@@ -112,3 +112,42 @@ def test_recovery_skips_completed_history_on_fresh_and_existing_stores(
         assert [item.source.message_id for item in pending] == list(range(2, 102))
 
     asyncio.run(run())
+
+
+def test_partial_recovery_index_setup_waits_for_a_writer_only_when_needed(
+    tmp_path, monkeypatch
+):
+    async def run():
+        path = tmp_path / "state.db"
+        store = IntentStore(path)
+        await store.initialize()
+        connect = sqlite3.connect
+        with closing(connect(path)) as writer:
+            writer.execute("DROP INDEX ix_pending_entry_reviews")
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute(
+                "INSERT INTO source_messages(channel_id,message_id,payload_json) "
+                "VALUES (1,1,'{}')"
+            )
+            # Hold the writer across the start of setup. A read transaction
+            # upgraded to a write can fail immediately despite busy_timeout.
+            loop = asyncio.get_running_loop()
+
+            def trace(statement):
+                if statement.startswith("BEGIN"):
+                    loop.call_soon_threadsafe(loop.call_later, 0.1, writer.commit)
+
+            def traced_connect(*args, **kwargs):
+                db = connect(*args, **kwargs)
+                db.set_trace_callback(trace)
+                return db
+
+            with monkeypatch.context() as patch:
+                patch.setattr(sqlite3, "connect", traced_connect)
+                await store.initialize()
+
+            assert await store.source_completed(1, 1)
+            writer.execute("BEGIN IMMEDIATE")
+            await store.initialize()
+
+    asyncio.run(run())

@@ -8,11 +8,13 @@ from .schema import (
     ENTRY_REVIEW_SCHEMA_SQL,
     LATEST_SCHEMA_SQL,
     LATEST_SCHEMA_VERSION,
+    PENDING_REVIEW_INDEX,
     PLANNING_CANDIDATE_SCHEMA_SQL,
     RECOVERY_INDEX_SQL,
     RECOVERY_NOTICE_SCHEMA_SQL,
     SOURCE_CURSOR_SCHEMA_SQL,
     SOURCE_DECISION_SCHEMA_SQL,
+    SOURCE_RECOVERY_INDEX,
     ZONE_HISTORY_SCHEMA_SQL,
     ZONE_LEDGER_SCHEMA_SQL,
 )
@@ -109,7 +111,16 @@ async def initialize_database(database_path: Path) -> None:
         version = int(row[0]) if row is not None else 0
 
         if version == LATEST_SCHEMA_VERSION:
-            await db.executescript("BEGIN;\n" + RECOVERY_INDEX_SQL + "COMMIT;")
+            # Ordinary reopens need no writer lock. For a partial setup, take
+            # it before the first CREATE so SQLite can wait for other writers.
+            cursor = await db.execute(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN (?, ?)",
+                (SOURCE_RECOVERY_INDEX, PENDING_REVIEW_INDEX),
+            )
+            if await cursor.fetchone() != (2,):
+                await db.executescript(
+                    "BEGIN IMMEDIATE;\n" + RECOVERY_INDEX_SQL + "COMMIT;"
+                )
             return
 
         if version in {4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}:

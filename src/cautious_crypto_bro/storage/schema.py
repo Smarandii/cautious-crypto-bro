@@ -128,11 +128,13 @@ LATEST_SCHEMA_SQL += ENTRY_REVIEW_SCHEMA_SQL
 
 # These secondary indexes are optional for correctness. Keep schema 17
 # readable by older binaries and leave isolated worker/intake schemas alone.
-RECOVERY_INDEX_SQL = """
-CREATE INDEX IF NOT EXISTS ix_source_recovery
+SOURCE_RECOVERY_INDEX = "ix_source_recovery"
+PENDING_REVIEW_INDEX = "ix_pending_entry_reviews"
+RECOVERY_INDEX_SQL = f"""
+CREATE INDEX IF NOT EXISTS {SOURCE_RECOVERY_INDEX}
 ON source_messages(channel_id, updated_at, message_id, status)
 WHERE status <> 'COMPLETED';
-CREATE INDEX IF NOT EXISTS ix_pending_entry_reviews
+CREATE INDEX IF NOT EXISTS {PENDING_REVIEW_INDEX}
 ON entry_reviews(created_at, channel_id, message_id, symbol)
 WHERE delivered_at IS NULL;
 """
