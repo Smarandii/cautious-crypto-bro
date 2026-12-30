@@ -2,6 +2,19 @@ from __future__ import annotations
 
 LATEST_SCHEMA_VERSION = 17
 
+# Optional indexes for the primary store only. Existing v17 readers can
+# ignore them. Keep isolated worker and intake schemas unchanged.
+RECENT_INTENTS_INDEX = "ix_recent_source_intents"
+EXECUTED_ACTIONS_INDEX = "ix_recent_executed_actions"
+SIGNAL_CONTEXT_INDEX_SQL = f"""
+CREATE INDEX IF NOT EXISTS {RECENT_INTENTS_INDEX}
+ON intents(channel_id, created_at DESC)
+WHERE status IN ('PENDING', 'EXECUTING', 'EXECUTED');
+CREATE INDEX IF NOT EXISTS {EXECUTED_ACTIONS_INDEX}
+ON position_actions(created_at DESC)
+WHERE status = 'EXECUTED';
+"""
+
 SOURCE_CURSOR_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS source_history_cursors (
     channel_id INTEGER PRIMARY KEY,

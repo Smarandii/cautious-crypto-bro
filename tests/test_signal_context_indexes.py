@@ -1,0 +1,176 @@
+"""Bound the work of loading recent history without changing the model's inputs."""
+
+import asyncio
+import sqlite3
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+from uuid import UUID
+
+import pytest
+
+from cautious_crypto_bro.domain import (
+    Entry,
+    EntryType,
+    PositionActionIntent,
+    PositionActionType,
+    Side,
+    SourceMessage,
+    TradingIntent,
+)
+from cautious_crypto_bro.storage import LATEST_SCHEMA_SQL, IntentStore
+
+pytestmark = pytest.mark.integration
+
+
+def seed_history(db):
+    # Older rows and newer, ineligible rows must both be skipped before LIMIT.
+    db.executescript("""
+        WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<20000)
+        INSERT INTO intents(intent_id,channel_id,message_id,payload_json,status,created_at,updated_at)
+        SELECT i,1,i,'{}',CASE WHEN i<=10000 THEN 'EXECUTED' ELSE 'FAILED' END,
+            CASE WHEN i<=10000 THEN '2020' ELSE '2030' END,'2020' FROM seq;
+        INSERT INTO position_actions(action_id,channel_id,message_id,payload_json,status,created_at,updated_at)
+        SELECT intent_id,channel_id,message_id,payload_json,status,created_at,updated_at FROM intents;
+    """)
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    for i, status in enumerate(
+        ["EXECUTED", "PENDING", "EXECUTING", "EXECUTED", "EXECUTED"], 1
+    ):
+        created = now - timedelta(seconds=1) if i == 1 else now
+        source = SourceMessage(
+            channel_id=2 if i == 4 else 1,
+            channel_title="Synthetic",
+            message_id=20000 + i,
+            published_at=created,
+            received_at=created,
+            text="Test",
+        )
+        intent = TradingIntent(
+            intent_id=UUID(int=100 - i),
+            source=source,
+            symbol="TESTUSDT",
+            created_at=created,
+            summary="Test",
+            confidence=1,
+            side=Side.LONG,
+            entry=Entry(type=EntryType.MARKET),
+            stop_loss=90,
+        )
+        action = PositionActionIntent(
+            action_id=UUID(int=200 - i),
+            source=source,
+            symbol="TESTUSDT",
+            created_at=created,
+            summary="Test",
+            confidence=1,
+            action=PositionActionType.REDUCE if i == 3 else PositionActionType.CLOSE,
+            close_pct=50 if i == 3 else None,
+        )
+        db.execute(
+            "INSERT INTO intents(intent_id,channel_id,message_id,payload_json,status,created_at,updated_at) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (
+                str(intent.intent_id),
+                source.channel_id,
+                source.message_id,
+                intent.model_dump_json(),
+                status,
+                created.isoformat(),
+                created.isoformat(),
+            ),
+        )
+        db.execute(
+            "INSERT INTO position_actions(action_id,channel_id,message_id,payload_json,status,"
+            "approval_mode,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
+            (
+                str(action.action_id),
+                source.channel_id,
+                source.message_id,
+                action.model_dump_json(),
+                "EXECUTED",
+                "MANUAL" if i % 2 == 0 else "AUTO",
+                created.isoformat(),
+                created.isoformat(),
+            ),
+        )
+
+
+@pytest.mark.parametrize("version", [None, 16, 17])
+def test_recent_context_skips_history_and_preserves_tied_limit(
+    tmp_path, monkeypatch, version
+):
+    async def run():
+        path = tmp_path / "state.db"
+        store = IntentStore(path)
+        if version is None:
+            await store.initialize()
+        with closing(sqlite3.connect(path)) as db, db:
+            if version is not None:
+                db.executescript(LATEST_SCHEMA_SQL)
+                if version == 16:
+                    db.execute("DROP TABLE entry_reviews")
+                db.execute(f"PRAGMA user_version={version}")
+            seed_history(db)
+        if version is not None:
+            await store.initialize()
+
+        # A scan of 10,000 rows exceeds this per-statement VM budget on
+        # any host. Exercise the real bindings, including an empty channel.
+        connect = sqlite3.connect
+
+        def bounded(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            db.set_progress_handler(lambda: 1, 10000)
+            return db
+
+        monkeypatch.setattr(sqlite3, "connect", bounded)
+        recent = await store.get_recent_source_intents(1, limit=4)
+        assert [(i.intent_id.int, i.status.value) for i in recent] == [
+            (98, "PENDING"),
+            (97, "EXECUTING"),
+            (95, "EXECUTED"),
+            (99, "EXECUTED"),
+        ]
+        assert await store.get_recent_source_intents(1, limit=2) == recent[:2]
+        assert await store.get_recent_source_intents(3) == ()
+        # All channels count. A reduction consumes the second slot before
+        # filtering, and the fourth tied action must stay outside the limit.
+        closes = await store.get_recent_executed_closes(limit=3)
+        assert [(a.action_id.int, a.status.value) for a in closes] == [
+            (198, "EXECUTED"),
+            (196, "EXECUTED"),
+        ]
+
+    asyncio.run(run())
+
+
+def test_context_setup_is_atomic_and_ordinary_reopen_needs_no_writer(tmp_path):
+    async def run():
+        path = tmp_path / "state.db"
+        store = IntentStore(path)
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript(LATEST_SCHEMA_SQL)
+            db.execute("PRAGMA user_version=17")
+            # Force the second CREATE to fail on a populated schema.
+            db.execute("CREATE TABLE ix_recent_executed_actions(id)")
+            with pytest.raises(
+                sqlite3.OperationalError, match="ix_recent_executed_actions"
+            ):
+                await store.initialize()
+            assert (
+                db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='ix_recent_source_intents'"
+                ).fetchone()
+                is None
+            )
+            db.execute("DROP TABLE ix_recent_executed_actions")
+            await store.initialize()
+            db.execute("DROP INDEX ix_recent_executed_actions")
+            await store.initialize()
+            assert db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_recent_executed_actions'"
+            ).fetchone() == (1,)
+            db.execute("BEGIN IMMEDIATE")
+            await store.initialize()
+
+    asyncio.run(run())

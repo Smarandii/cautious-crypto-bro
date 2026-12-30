@@ -148,8 +148,10 @@ def migrate_from(
         # Policy-focused fixtures include the legacy execution tables read
         # by the interrupted-notice backfill.
         db.executescript("""
-            CREATE TABLE intents(intent_id TEXT PRIMARY KEY, status TEXT, error TEXT);
-            CREATE TABLE position_actions(action_id TEXT PRIMARY KEY, status TEXT, error TEXT);
+            CREATE TABLE intents(intent_id TEXT PRIMARY KEY, status TEXT, error TEXT,
+                                 channel_id INTEGER, created_at TEXT);
+            CREATE TABLE position_actions(action_id TEXT PRIMARY KEY, status TEXT, error TEXT,
+                                          created_at TEXT);
         """)
 
         if version >= 5:
