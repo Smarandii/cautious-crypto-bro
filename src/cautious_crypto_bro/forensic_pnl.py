@@ -345,16 +345,26 @@ def _reconciled_attempt_state(item: dict) -> dict:
     }
 
 
-def _entry_history_by_id(history: list[dict] | None) -> dict[str, list[dict]] | None:
-    if history is None:
+def _entry_history_by_id(
+    history: list[dict] | None, items: dict[str, dict]
+) -> dict[str, list[dict]] | None:
+    if not history:
         return None
-    by_id: dict[str, list[dict]] = defaultdict(list)
+    # History also covers attempts without fills or a position in the lineage.
+    by_id: dict[str, list[dict]] = {
+        order_id: []
+        for item in items.values()
+        for order_id in item.get("entry_order_ids", [])
+        if isinstance(order_id, str)
+    }
     for order in history:
         if not isinstance(order, dict):
             # Leave malformed archives to the original per-position checks.
             return None
         # Match entry_orders_settled's keys and preserve conflicting duplicates.
-        by_id[str(order.get("orderId") or "")].append(order)
+        order_id = str(order.get("orderId") or "")
+        if order_id in by_id:
+            by_id[order_id].append(order)
     return by_id
 
 
@@ -366,7 +376,7 @@ def _verify_entry_settlement(
         for source in lineage
         for item in source["intents"]
     }
-    history_by_id = _entry_history_by_id(history)
+    history_by_id = _entry_history_by_id(history, items)
     for position in positions:
         item = items.get(position["intent_id"], {})
         evidence = item.get("entry_evidence") or {}

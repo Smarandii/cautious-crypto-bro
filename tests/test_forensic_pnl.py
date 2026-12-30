@@ -28,14 +28,16 @@ def _write_jsonl(archive, name, rows) -> None:
 
 
 @pytest.mark.parametrize(
-    "conflict",
+    ("extra", "status"),
     [
-        {"orderStatus": "New"},
-        {"orderId": 12},  # The validator compares stringified exchange IDs.
-        {"updatedTime": "invalid"},
+        ({"orderStatus": "New"}, "unresolved"),
+        ({"orderId": 12}, "unresolved"),  # The validator stringifies exchange IDs.
+        ({"updatedTime": "invalid"}, "unresolved"),
+        ({"orderId": "012", "updatedTime": "invalid"}, "settled"),
+        ({"orderId": "unfilled", "orderStatus": "Cancelled"}, "settled"),
     ],
 )
-def test_history_conflicts_only_block_the_affected_position(tmp_path, conflict):
+def test_history_conflicts_only_block_the_affected_position(tmp_path, extra, status):
     intents = [
         {
             "intent_id": symbol,
@@ -58,7 +60,7 @@ def test_history_conflicts_only_block_the_affected_position(tmp_path, conflict):
     rows = settled_entry_fixture(intents, fills, quantities)
     history = rows["bybit/entry_order_history.jsonl"]
     # A conflict before the valid second leg must survive. Exact repeats are OK.
-    history.insert(0, history[1] | conflict)
+    history.insert(0, history[1] | extra)
     history.append(history[-1].copy())
     bundle = tmp_path / "settlement.zip"
     with zipfile.ZipFile(bundle, "w") as archive:
@@ -71,7 +73,7 @@ def test_history_conflicts_only_block_the_affected_position(tmp_path, conflict):
 
     positions = analyzer.reconcile(bundle)
     assert {p["symbol"]: p["entry_settlement_status"] for p in positions} == {
-        "AUSDT": "unresolved",
+        "AUSDT": status,
         "BUSDT": "settled",
     }
 
