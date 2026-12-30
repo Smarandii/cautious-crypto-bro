@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from itertools import batched
 from uuid import UUID
+
+import aiosqlite
 
 from ..domain import (
     ApprovalMode,
@@ -15,12 +18,38 @@ from ..domain import (
 )
 from ._connection import _Store, sqlite_connection
 from ._shared import SharedRepositoryMixin
+from .schema import LATEST_SCHEMA_SQL, SIGNAL_CONTEXT_INDEX_SQL
 
 EXPIRED_ACTION_ERROR = (
     "Lifecycle instruction expired before approval; no exchange action sent"
 )
 CONTRACT_REVIEW_PREFIX = "Unverified lifecycle contract: "
 ROUTING_SKIP_PREFIX = "Lifecycle routing skip: "
+
+# SQLite omits IF NOT EXISTS from the stored index definitions.
+_STANDARD_DDL = {
+    sql.strip()
+    for sql in (
+        LATEST_SCHEMA_SQL + SIGNAL_CONTEXT_INDEX_SQL.replace("IF NOT EXISTS ", "")
+    ).split(";")
+}
+
+
+async def _withdrawal_batch_size(db: aiosqlite.Connection, count: int) -> int:
+    if count < 16:
+        return 1
+    # Check under the writer lock. Custom triggers, views or constraints may
+    # depend on updating each intent and its strategy before the next pair.
+    table_count = 0
+    for kind, sql in await db.execute_fetchall(
+        "SELECT type, sql FROM sqlite_master WHERE sql IS NOT NULL AND "
+        "tbl_name COLLATE NOCASE IN ('intents', 'position_strategies', 'position_actions')"
+    ):
+        if sql not in _STANDARD_DDL:
+            return 1
+        if kind == "table":
+            table_count += 1
+    return 256 if table_count == 3 else 1
 
 
 def lifecycle_routing_skip_reason(
@@ -329,25 +358,29 @@ class PositionActionRepositoryImpl(SharedRepositoryMixin, _Store):
     ) -> None:
         async with sqlite_connection(self._database_path) as db:
             await db.execute("BEGIN IMMEDIATE")
-            for ident in targets:
-                await db.execute(
+            batch_size = await _withdrawal_batch_size(db, len(targets))
+            for ids in batched(map(str, targets), batch_size):
+                await db.executemany(
                     "UPDATE intents SET status = ?, error = ?, updated_at = CURRENT_TIMESTAMP WHERE intent_id = ? AND status IN (?, ?)",
                     (
-                        IntentStatus.SKIPPED.value,
-                        "Entry withdrawn by source",
-                        str(ident),
-                        IntentStatus.PENDING.value,
-                        IntentStatus.EXECUTING.value,
+                        (
+                            IntentStatus.SKIPPED.value,
+                            "Entry withdrawn by source",
+                            ident,
+                            IntentStatus.PENDING.value,
+                            IntentStatus.EXECUTING.value,
+                        )
+                        for ident in ids
                     ),
                 )
-                await db.execute(
+                await db.executemany(
                     "UPDATE position_strategies SET entry_frozen = 1, rebalance_needed = 1, updated_at = CURRENT_TIMESTAMP WHERE strategy_id = ? AND status != ?",
-                    (str(ident), StrategyStatus.CLOSED.value),
+                    ((ident, StrategyStatus.CLOSED.value) for ident in ids),
                 )
                 if complete and flat:
-                    await db.execute(
+                    await db.executemany(
                         "UPDATE position_strategies SET status = ?, rebalance_needed = 0, updated_at = CURRENT_TIMESTAMP WHERE strategy_id = ?",
-                        (StrategyStatus.CLOSED.value, str(ident)),
+                        ((StrategyStatus.CLOSED.value, ident) for ident in ids),
                     )
             if complete or error is not None:
                 await db.execute(

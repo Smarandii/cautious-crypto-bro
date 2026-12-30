@@ -2,7 +2,7 @@
 # Dependabot tracks both upstream images and their immutable digests.
 FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim@sha256:e5b65587bce7de595f299855d7385fe7fca39b8a74baa261ba1b7147afa78e58 AS uv
 
-FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS os
+FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2 AS os
 # The pinned image can lag security fixes for installed OS packages.
 # Disable download retries while bootstrapping past CVE-2026-109518.
 RUN apt-get -o Acquire::Retries=0 update \
