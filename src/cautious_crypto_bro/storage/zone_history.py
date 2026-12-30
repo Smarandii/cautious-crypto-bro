@@ -51,12 +51,11 @@ async def _allocation_bounds(
     db: aiosqlite.Connection, symbols: Sequence[str], now_ms: int
 ) -> dict[str, int | None]:
     """Unknown legacy clocks retain full catch-up; no inferred fill timestamps."""
-    placeholders = ",".join("?" for _ in symbols)
     cursor = await db.execute(
         "SELECT g.symbol,z.plan_json FROM zone_allocations z "
         "JOIN zone_groups g USING(group_id) "
-        f"WHERE g.symbol IN ({placeholders})",
-        tuple(symbols),
+        "WHERE g.symbol IN (SELECT value FROM json_each(?))",
+        (json.dumps(symbols),),
     )
     oldest: dict[str, int] = {}
     unknown = set()
@@ -104,40 +103,45 @@ class ZoneHistoryRepositoryImpl(_Store):
             symbols = tuple(sorted(set(symbols)))
             bounds = await _allocation_bounds(db, symbols, now_ms)
             eligible = []
-            for symbol in sorted(set(symbols)):
+            windows = []
+            resets = []
+            for symbol in symbols:
+                query_floor = max(floor, bounds[symbol] or 1)
                 for lane in ("recent", "archive"):
-                    query_floor = max(floor, bounds[symbol] or 1)
                     if lane == "archive" and query_floor >= max(
                         1, now_ms - RECENT_HISTORY_MS
                     ):
                         continue
                     eligible.append((symbol, lane))
                     start, end = _window(lane, 0, now_ms, bounds[symbol])
-                    await db.execute(
-                        "INSERT OR IGNORE INTO zone_history_queries"
-                        "(symbol,lane,start_ms,end_ms,limited_before_ms) VALUES (?,?,?,?,?)",
-                        (symbol, lane, start, end, floor),
-                    )
-                    # Retention is an explicit limitation, never fabricated coverage.
-                    await db.execute(
-                        "UPDATE zone_history_queries SET start_ms=?,end_ms=?,cursor='',"
-                        "seen_cursors_json='[]',last_error='History window precedes allocation/retention boundary' "
-                        "WHERE symbol=? AND lane=? AND start_ms<?",
-                        (start, end, symbol, lane, query_floor),
-                    )
-                    await db.execute(
-                        "UPDATE zone_history_queries SET limited_before_ms=? "
-                        "WHERE symbol=? AND lane=?",
-                        (floor, symbol, lane),
-                    )
-            eligible_sql = " OR ".join("(symbol=? AND lane=?)" for _ in eligible)
-            eligible_values = tuple(value for pair in eligible for value in pair)
+                    windows.append((symbol, lane, start, end, floor))
+                    resets.append((start, end, symbol, lane, query_floor))
+            await db.executemany(
+                "INSERT OR IGNORE INTO zone_history_queries"
+                "(symbol,lane,start_ms,end_ms,limited_before_ms) VALUES (?,?,?,?,?)",
+                windows,
+            )
+            # Retention is an explicit limitation, never fabricated coverage.
+            await db.executemany(
+                "UPDATE zone_history_queries SET start_ms=?,end_ms=?,cursor='',"
+                "seen_cursors_json='[]',last_error='History window precedes allocation/retention boundary' "
+                "WHERE symbol=? AND lane=? AND start_ms<?",
+                resets,
+            )
+            await db.executemany(
+                "UPDATE zone_history_queries SET limited_before_ms=? "
+                "WHERE symbol=? AND lane=?",
+                ((floor, symbol, lane) for symbol, lane in eligible),
+            )
+            # Bind exact pairs as data so the SQL expression depth stays constant.
             cursor = await db.execute(
                 "SELECT symbol,lane,start_ms,end_ms,cursor,seen_cursors_json,limited_before_ms "
-                f"FROM zone_history_queries WHERE ({eligible_sql}) "
-                "AND last_attempt_ms<=? ORDER BY last_attempt_ms,lane DESC,symbol LIMIT ?",
+                "FROM zone_history_queries JOIN json_each(?) AS eligible "
+                "ON symbol=json_extract(eligible.value,'$[0]') "
+                "AND lane=json_extract(eligible.value,'$[1]') "
+                "WHERE last_attempt_ms<=? ORDER BY last_attempt_ms,lane DESC,symbol LIMIT ?",
                 (
-                    *eligible_values,
+                    json.dumps(eligible),
                     now_ms - HISTORY_QUERY_INTERVAL_MS,
                     HISTORY_QUERY_BUDGET,
                 ),
@@ -156,11 +160,10 @@ class ZoneHistoryRepositoryImpl(_Store):
                 )
                 for row in await cursor.fetchall()
             )
-            for query in queries:
-                await db.execute(
-                    "UPDATE zone_history_queries SET last_attempt_ms=? WHERE symbol=? AND lane=?",
-                    (now_ms, query.symbol, query.lane),
-                )
+            await db.executemany(
+                "UPDATE zone_history_queries SET last_attempt_ms=? WHERE symbol=? AND lane=?",
+                ((now_ms, query.symbol, query.lane) for query in queries),
+            )
             await db.commit()
         return queries
 
