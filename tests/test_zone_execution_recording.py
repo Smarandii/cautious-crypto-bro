@@ -417,7 +417,10 @@ def test_execution_conflict_preserves_only_the_valid_prefix(
 
 
 @pytest.mark.parametrize("failure", ["storage", "cancel"])
-def test_group_replay_rolls_back_interrupted_writes(tmp_path, monkeypatch, failure):
+@pytest.mark.parametrize("full_retry", [False, True])
+def test_group_replay_keeps_committed_fills_on_interruption(
+    tmp_path, monkeypatch, failure, full_retry
+):
     async def run():
         database = tmp_path / "partial.sqlite3"
         store, group, plans = await zones(database)
@@ -447,22 +450,32 @@ def test_group_replay_rolls_back_interrupted_writes(tmp_path, monkeypatch, failu
             else:
                 await supervisor.reconcile_once()
 
-        assert await _recorded_rows(store, group) == []
+        restarted = IntentStore(database)
+        rows = await _recorded_rows(restarted, group)
+        assert [(r.execution_id, r.quantity) for r in rows] == [("a", D("0.1"))]
         with closing(sqlite3.connect(database)) as db:
-            error, completed = db.execute(
-                "SELECT last_error,completed_end_ms FROM zone_history_queries WHERE lane='recent'"
+            cursor, error, completed = db.execute(
+                "SELECT cursor,last_error,completed_end_ms FROM zone_history_queries WHERE lane='recent'"
             ).fetchone()
-            assert completed is None
+            assert cursor == "" and completed is None
             if failure == "storage":
                 assert "synthetic write failure" in error
+            else:
+                assert error is None
 
-        gateway.execution_rows["BTCUSDT"] = [second, first, first]
-        _make_replay_due(store)
-        restarted = IntentStore(database)
+        gateway.execution_rows["BTCUSDT"] = [first, second] if full_retry else [second]
+        _make_replay_due(restarted)
         await _supervisor(restarted, gateway).reconcile_once()
         rows = await _recorded_rows(restarted, group)
-        assert sorted(row.execution_id for row in rows) == ["a", "b"]
-        assert sum(row.quantity for row in rows) == D("0.3")
+        assert sorted((r.execution_id, r.quantity) for r in rows) == [
+            ("a", D("0.1")),
+            ("b", D("0.2")),
+        ]
+        with closing(sqlite3.connect(database)) as db:
+            completed, error = db.execute(
+                "SELECT completed_end_ms,last_error FROM zone_history_queries"
+            ).fetchone()
+            assert completed is not None and error is None
 
     asyncio.run(run())
 

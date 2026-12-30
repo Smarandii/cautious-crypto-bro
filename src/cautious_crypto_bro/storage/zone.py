@@ -385,21 +385,15 @@ class ZoneLedgerRepositoryImpl(_Store):
     async def record_zone_execution_batch(
         self, executions: Sequence[ZoneExecution]
     ) -> None:
-        """Commit verified fills in order, stopping at the first ledger conflict."""
+        """Reuse the connection but keep every verified fill independently durable."""
         if not executions:
             return
         async with sqlite_connection(self._database_path) as db:
             await db.execute("PRAGMA foreign_keys=ON")
-            await db.execute("BEGIN IMMEDIATE")
             for execution in executions:
-                try:
-                    is_new = await _is_new_zone_execution(db, execution)
-                except StoreError:
-                    # Preserve earlier evidence even if it disappears on retry.
-                    # Reraise before the caller can advance the history cursor.
-                    await db.commit()
-                    raise
-                if is_new:
+                # A retry after interruption may omit already observed fills.
+                await db.execute("BEGIN IMMEDIATE")
+                if await _is_new_zone_execution(db, execution):
                     await db.execute(
                         "INSERT INTO zone_executions(execution_id,order_id,payload_json) VALUES (?,?,?)",
                         (
@@ -408,7 +402,7 @@ class ZoneLedgerRepositoryImpl(_Store):
                             execution.model_dump_json(),
                         ),
                     )
-            await db.commit()
+                await db.commit()
 
     async def zone_bound_orders(self, group_id: UUID) -> tuple[ZoneOrder, ...]:
         """Confirmed order identities bound to a group's zones."""
