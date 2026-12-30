@@ -1,5 +1,7 @@
 import asyncio
 import json
+import sqlite3
+from contextlib import closing
 from datetime import timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -26,6 +28,92 @@ from cautious_crypto_bro.execution_coordinator import ExecutionCoordinator
 from cautious_crypto_bro.position_supervisor import PositionSupervisor
 from cautious_crypto_bro.signals.evidence import _current_post_action_evidence
 from cautious_crypto_bro.storage import IntentStore
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("outcome", ["flat", "held", "uncertain", "trigger"])
+def test_withdrawal_preserves_both_durable_stages(tmp_path, outcome):
+    async def run():
+        path = tmp_path / "withdrawal.db"
+        store = IntentStore(path)
+        await store.initialize()
+        action = PositionActionIntent(
+            source=source("Cancel BTC orders", 800),
+            symbol="BTCUSDT",
+            action=PositionActionType.CANCEL_ENTRIES,
+            summary="Cancel",
+            confidence=1,
+        )
+        targets = tuple(uuid4() for _ in range(300))
+        with closing(sqlite3.connect(path)) as db:
+            db.executemany(
+                "INSERT INTO intents(intent_id,channel_id,message_id,payload_json,"
+                "status,created_at,updated_at) VALUES (?,0,?,'{}',?,'old','old')",
+                (
+                    (str(key), i, ("PENDING", "EXECUTING", "EXECUTED")[i % 3])
+                    for i, key in enumerate(targets)
+                ),
+            )
+            db.execute(
+                "INSERT INTO position_strategies(strategy_id,symbol,side,status,"
+                "created_at,updated_at) SELECT intent_id,'BTCUSDT','LONG',"
+                "CASE WHEN message_id%3=2 THEN 'CLOSED' ELSE 'ENTERING' END,"
+                "'old','old' FROM intents"
+            )
+            db.execute(
+                "INSERT INTO position_actions(action_id,channel_id,message_id,"
+                "payload_json,status,created_at,updated_at) "
+                "VALUES (?,0,800,?,'EXECUTING','old','old')",
+                (str(action.action_id), action.model_dump_json()),
+            )
+            if outcome == "trigger":
+                db.executescript("""
+                    CREATE TRIGGER require_pairs AFTER UPDATE ON intents
+                    WHEN (SELECT count(*) FROM intents WHERE status='SKIPPED')
+                       > (SELECT count(*) FROM position_strategies WHERE entry_frozen) + 1
+                    BEGIN SELECT RAISE(FAIL,'out of order'); END;
+                    CREATE TRIGGER fail_completion BEFORE UPDATE ON position_actions
+                    BEGIN SELECT RAISE(FAIL,'completion failed'); END;
+                """)
+            db.commit()
+            await store.record_entry_cancellation(action, targets)
+            assert db.execute(
+                "SELECT status, count(*) FROM intents GROUP BY status ORDER BY status"
+            ).fetchall() == [("EXECUTED", 100), ("SKIPPED", 200)]
+            strategies = (
+                "SELECT status,entry_frozen,rebalance_needed,count(*) "
+                "FROM position_strategies GROUP BY 1,2,3 ORDER BY 1,2,3"
+            )
+            frozen = [("CLOSED", 0, 0, 100), ("ENTERING", 1, 1, 200)]
+            assert db.execute(strategies).fetchall() == frozen
+            action_status = "SELECT status,error FROM position_actions"
+            assert db.execute(action_status).fetchone() == ("EXECUTING", None)
+            if outcome == "trigger":
+                with pytest.raises(sqlite3.IntegrityError, match="completion failed"):
+                    await store.record_entry_cancellation(
+                        action, targets, complete=True, flat=True
+                    )
+                assert db.execute(strategies).fetchall() == frozen
+                assert db.execute(action_status).fetchone() == ("EXECUTING", None)
+                return
+            error = "lost connection" if outcome == "uncertain" else None
+            await store.record_entry_cancellation(
+                action,
+                targets,
+                complete=error is None,
+                flat=outcome == "flat",
+                error=error,
+            )
+            expected = [("CLOSED", 0, 0, 100), ("CLOSED", 1, 0, 200)]
+            assert db.execute(strategies).fetchall() == (
+                expected if outcome == "flat" else frozen
+            )
+            assert db.execute(action_status).fetchone() == (
+                "UNCERTAIN" if error else "EXECUTED",
+                error,
+            )
+
+    asyncio.run(run())
 
 
 @pytest.mark.integration
