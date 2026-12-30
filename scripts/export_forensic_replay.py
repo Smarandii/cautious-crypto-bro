@@ -181,11 +181,20 @@ def _entry_orders_settled(
     )
 
 
-def _child_positions(history: list[dict]) -> dict[str, list[int]]:
+def _child_positions(
+    history: list[dict], plans: list[_EntryAttempt]
+) -> dict[str, list[int]]:
+    # Account history can contain many unrelated strategies' closing orders.
+    tracked_links = {
+        order["order_link_id"]
+        for attempt in plans
+        if attempt.evidence is not None
+        for order in attempt.evidence["entry_orders"]
+    }
     by_parent = defaultdict(list)
     for index, row in enumerate(history):
         parent = row.get("parentOrderLinkId")
-        if parent is not None and parent != "":
+        if parent in tracked_links:
             by_parent[parent].append(index)
     return by_parent
 
@@ -610,7 +619,6 @@ def export_bundle(
     )
     open_account_orders_as_of = datetime.now(UTC).isoformat()
     open_entry_orders_as_of = open_account_orders_as_of
-    tracked_entry_order_ids = {str(order_id) for order_id in entry_order_ids}
     current_entry_orders = [
         order
         for order in open_account_orders
@@ -624,7 +632,7 @@ def export_bundle(
         "TrailingStop",
     }
     unmatched_entry_order_count = sum(
-        str(order.get("orderId") or "") not in tracked_entry_order_ids
+        str(order.get("orderId") or "") not in entry_order_ids
         and not (
             order.get("reduceOnly") is True
             or str(order.get("reduceOnly")).casefold() == "true"
@@ -732,7 +740,7 @@ def export_bundle(
         if not entry_fills:
             continue
         if child_positions is None:
-            child_positions = _child_positions(order_history)
+            child_positions = _child_positions(order_history, plans)
         # Every execution of this plan's own orders (entries, installed exits
         # and coordinator closes) so Closed-PnL can be attributed by identity.
         attached = _attached_closing_orders(attempt, order_history, child_positions)
