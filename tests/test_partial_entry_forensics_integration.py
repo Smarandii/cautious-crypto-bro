@@ -508,6 +508,76 @@ def test_unsettled_or_incomplete_entry_evidence_cannot_become_complete_pnl(
     assert position["complete"] is False
 
 
+@pytest.mark.parametrize("case", ["identical", "conflict", "open"])
+def test_export_preserves_duplicate_and_open_entry_evidence(
+    tmp_path, monkeypatch, case
+):
+    database = tmp_path / "entries.sqlite3"
+    exchange, _, _, _ = asyncio.run(executed_attempt(database, Side.LONG, "", True))
+    expected_history = []
+
+    def edit(pages):
+        history = pages["/v5/order/history"]
+        entry = history[0]
+        if case == "open":
+            pages["/v5/order/realtime"].append(entry | {"orderLinkId": "foreign"})
+        elif case == "identical":
+            history.append(entry.copy())
+        else:
+            # Each record would settle on its own. Both must reach the verifier.
+            history.append(entry | {"updatedTime": str(int(entry["updatedTime"]) + 1)})
+        expected_history.extend(row for row in history if not row["reduceOnly"])
+
+    bundle = tmp_path / "evidence.zip"
+    export_attempt(database, exchange, bundle, monkeypatch, edit)
+    with zipfile.ZipFile(bundle) as archive:
+        rows = archive.read("forensic/bybit/entry_order_history.jsonl").splitlines()
+        assert [json.loads(row) for row in rows] == expected_history
+        [item] = json.loads(archive.read("forensic/analysis/trade_lineage.jsonl"))[
+            "intents"
+        ]
+    assert item["entry_evidence"]["entry_orders_settled"] is (case == "identical")
+
+
+def test_interleaved_closing_orders_keep_exchange_order_and_last_qualified_parent(
+    tmp_path, monkeypatch
+):
+    database = tmp_path / "stops.sqlite3"
+    exchange, _, _, _ = asyncio.run(
+        executed_attempt(database, Side.LONG, "", False, native_stop=True)
+    )
+    stops = [row for row in exchange.orders.values() if row["reduceOnly"]]
+    first, second = stops[:2]
+    first_link = first["parentOrderLinkId"]
+    second_link = second["parentOrderLinkId"]
+    assert first_link != second_link
+
+    def edit(pages):
+        history = pages["/v5/order/history"]
+        history[:] = [row for row in history if not row["reduceOnly"]]
+        history.extend(
+            [
+                second,
+                first,
+                second | {"orderId": "third"},
+                first | {"orderId": second["orderId"]},
+                second | {"qty": "malformed"},
+            ]
+        )
+
+    bundle = tmp_path / "stops.zip"
+    export_attempt(database, exchange, bundle, monkeypatch, edit)
+    with zipfile.ZipFile(bundle) as archive:
+        [item] = json.loads(archive.read("forensic/analysis/trade_lineage.jsonl"))[
+            "intents"
+        ]
+    assert item["entry_evidence"]["attached_closing_orders"] == [
+        {"order_id": second["orderId"], "parent_order_link_id": first_link},
+        {"order_id": first["orderId"], "parent_order_link_id": first_link},
+        {"order_id": "third", "parent_order_link_id": second_link},
+    ]
+
+
 def test_binding_cannot_claim_an_entry_quantity_outside_the_saved_plan(
     tmp_path, monkeypatch
 ):
