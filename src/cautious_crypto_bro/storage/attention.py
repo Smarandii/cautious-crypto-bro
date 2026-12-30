@@ -10,21 +10,27 @@ class OperatorAttentionRepositoryImpl(_Store):
     async def get_operator_attention(
         self, *, limit: int, offset: int
     ) -> tuple[OperatorAttentionItem, ...]:
+        # The status indexes cover rowids, so SQLite can skip reading payloads
+        # for healthy rows without narrowing the set of approval modes.
         rows = await self._fetch(
             """
             SELECT 'strategy' AS kind, s.strategy_id AS record_id, s.symbol,
                    s.status, COALESCE(s.pause_reason, i.error) AS reason, s.updated_at
             FROM position_strategies AS s
             LEFT JOIN intents AS i ON i.intent_id = s.strategy_id
-            WHERE s.status IN (?, ?)
+            WHERE s.rowid IN (
+                SELECT rowid FROM position_strategies WHERE status IN (?, ?)
+            )
             UNION ALL
             SELECT 'entry', intent_id, json_extract(payload_json, '$.symbol'),
                    status, error, updated_at
-            FROM intents WHERE status = ?
+            FROM intents
+            WHERE rowid IN (SELECT rowid FROM intents WHERE status = ?)
             UNION ALL
             SELECT 'action', action_id, json_extract(payload_json, '$.symbol'),
                    status, error, updated_at
-            FROM position_actions WHERE status = ?
+            FROM position_actions
+            WHERE rowid IN (SELECT rowid FROM position_actions WHERE status = ?)
             ORDER BY updated_at, kind, record_id
             LIMIT ? OFFSET ?
             """,
