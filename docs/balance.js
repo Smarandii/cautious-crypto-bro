@@ -29,8 +29,15 @@ function renderDailyBalance(feed, refreshFailed = false) {
     parent.append(element);
     return element;
   };
-  const number = (value, digits = 2) =>
-    Number(value).toLocaleString("en-US", { maximumFractionDigits: digits });
+  const formatters = {};
+  const number = (value, digits = 2) => {
+    if (!formatters[digits]) {
+      formatters[digits] = new Intl.NumberFormat("en-US", {
+        maximumFractionDigits: digits,
+      });
+    }
+    return formatters[digits].format(Number(value));
+  };
   const signed = (value) =>
     value == null
       ? "Unavailable"

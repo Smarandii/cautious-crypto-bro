@@ -127,10 +127,16 @@ function renderTradeHistory(data, refreshFailed = false) {
     ),
   );
   const risk = data?.risk ?? {};
-  const number = (value, digits = 2) =>
-    Number.isFinite(value)
-      ? value.toLocaleString("en-US", { maximumFractionDigits: digits })
-      : "Unknown";
+  const formatters = {};
+  const number = (value, digits = 2) => {
+    if (!Number.isFinite(value)) return "Unknown";
+    if (!formatters[digits]) {
+      formatters[digits] = new Intl.NumberFormat("en-US", {
+        maximumFractionDigits: digits,
+      });
+    }
+    return formatters[digits].format(value);
+  };
   const settings = add("dl", "");
   settings.className = "trade-settings";
   const controlFraction = risk.long_exit_control_fraction;
