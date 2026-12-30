@@ -156,7 +156,7 @@ def test_persistent_page_budget_never_claims_an_infinite_history_complete(tmp_pa
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("incomplete", [False, True])
+@pytest.mark.parametrize("incomplete", [None, "missing-cursor", "disconnect"])
 def test_http_pages_to_sqlite_resume_without_inventing_completeness(
     tmp_path, incomplete
 ):
@@ -175,6 +175,8 @@ def test_http_pages_to_sqlite_resume_without_inventing_completeness(
             if not rows:
                 result = {"list": [], "nextPageCursor": ""}
             elif request.url.params.get("cursor") == "page-2":
+                if self.broken == "disconnect":
+                    raise httpx.ReadError("synthetic disconnect", request=request)
                 result = {"list": [rows[1]], "nextPageCursor": ""}
                 if self.broken:
                     del result["nextPageCursor"]

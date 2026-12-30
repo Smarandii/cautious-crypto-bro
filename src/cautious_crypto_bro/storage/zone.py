@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from decimal import Decimal
 from uuid import UUID
+
+import aiosqlite
 
 from ..domain import (
     AccountOrder,
@@ -235,6 +238,43 @@ def _native_stop_snapshot(
     }
 
 
+async def _is_new_zone_execution(
+    db: aiosqlite.Connection, execution: ZoneExecution
+) -> bool:
+    cursor = await db.execute(
+        "SELECT o.payload_json,g.side FROM zone_orders o "
+        "JOIN zone_allocations z USING(zone_id) JOIN zone_groups g USING(group_id) "
+        "WHERE o.order_id=?",
+        (execution.order_id,),
+    )
+    row = await cursor.fetchone()
+    if row is None:
+        raise StoreError("Execution has no confirmed zone order owner")
+    order = ZoneOrder.model_validate_json(row[0])
+    opening = order.role == "ENTRY"
+    expected_side = (
+        Side(row[1]) if opening else (Side.SHORT if row[1] == "LONG" else Side.LONG)
+    )
+    expected_closed = Decimal("0") if opening else execution.quantity
+    if (
+        execution.side is not expected_side
+        or execution.closed_quantity != expected_closed
+    ):
+        raise StoreError(
+            "Execution direction/closed quantity conflicts with its order role"
+        )
+    cursor = await db.execute(
+        "SELECT payload_json FROM zone_executions WHERE execution_id=?",
+        (execution.execution_id,),
+    )
+    old = await cursor.fetchone()
+    if old is None:
+        return True
+    if ZoneExecution.model_validate_json(old[0]) != execution:
+        raise StoreError("Exchange execution identity conflicts with retained evidence")
+    return False
+
+
 class ZoneLedgerRepositoryImpl(_Store):
     async def register_zone(self, group_id: UUID, intent_id: UUID) -> None:
         """Freeze a saved plan and lineage; do not enroll it in live supervision."""
@@ -340,53 +380,29 @@ class ZoneLedgerRepositoryImpl(_Store):
             await db.commit()
 
     async def record_zone_execution(self, execution: ZoneExecution) -> None:
+        await self.record_zone_execution_batch((execution,))
+
+    async def record_zone_execution_batch(
+        self, executions: Sequence[ZoneExecution]
+    ) -> None:
+        """Reuse the connection but keep every verified fill independently durable."""
+        if not executions:
+            return
         async with sqlite_connection(self._database_path) as db:
             await db.execute("PRAGMA foreign_keys=ON")
-            await db.execute("BEGIN IMMEDIATE")
-            cursor = await db.execute(
-                "SELECT o.payload_json,g.side FROM zone_orders o "
-                "JOIN zone_allocations z USING(zone_id) JOIN zone_groups g USING(group_id) "
-                "WHERE o.order_id=?",
-                (execution.order_id,),
-            )
-            row = await cursor.fetchone()
-            if row is None:
-                raise StoreError("Execution has no confirmed zone order owner")
-            order = ZoneOrder.model_validate_json(row[0])
-            opening = order.role == "ENTRY"
-            expected_side = (
-                Side(row[1])
-                if opening
-                else (Side.SHORT if row[1] == "LONG" else Side.LONG)
-            )
-            expected_closed = Decimal("0") if opening else execution.quantity
-            if (
-                execution.side is not expected_side
-                or execution.closed_quantity != expected_closed
-            ):
-                raise StoreError(
-                    "Execution direction/closed quantity conflicts with its order role"
-                )
-            cursor = await db.execute(
-                "SELECT payload_json FROM zone_executions WHERE execution_id=?",
-                (execution.execution_id,),
-            )
-            old = await cursor.fetchone()
-            if old is not None:
-                if ZoneExecution.model_validate_json(old[0]) != execution:
-                    raise StoreError(
-                        "Exchange execution identity conflicts with retained evidence"
+            for execution in executions:
+                # A retry after interruption may omit already observed fills.
+                await db.execute("BEGIN IMMEDIATE")
+                if await _is_new_zone_execution(db, execution):
+                    await db.execute(
+                        "INSERT INTO zone_executions(execution_id,order_id,payload_json) VALUES (?,?,?)",
+                        (
+                            execution.execution_id,
+                            execution.order_id,
+                            execution.model_dump_json(),
+                        ),
                     )
-            else:
-                await db.execute(
-                    "INSERT INTO zone_executions(execution_id,order_id,payload_json) VALUES (?,?,?)",
-                    (
-                        execution.execution_id,
-                        execution.order_id,
-                        execution.model_dump_json(),
-                    ),
-                )
-            await db.commit()
+                await db.commit()
 
     async def zone_bound_orders(self, group_id: UUID) -> tuple[ZoneOrder, ...]:
         """Confirmed order identities bound to a group's zones."""

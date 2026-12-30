@@ -139,7 +139,5 @@ async def _record_group_executions(
     # Zen of Python: "In the face of ambiguity, refuse the temptation to guess."
     # An observed maximum is never a completeness checkpoint. Only consumed
     # query pages advance, and retained execution IDs make replay idempotent.
-    for execution in sorted(
-        executions, key=lambda e: (e.executed_at_ms, e.execution_id)
-    ):
-        await store.record_zone_execution(execution)
+    executions.sort(key=lambda e: (e.executed_at_ms, e.execution_id))
+    await store.record_zone_execution_batch(executions)
