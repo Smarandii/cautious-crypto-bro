@@ -345,6 +345,19 @@ def _reconciled_attempt_state(item: dict) -> dict:
     }
 
 
+def _entry_history_by_id(history: list[dict] | None) -> dict[str, list[dict]] | None:
+    if history is None:
+        return None
+    by_id: dict[str, list[dict]] = defaultdict(list)
+    for order in history:
+        if not isinstance(order, dict):
+            # Leave malformed archives to the original per-position checks.
+            return None
+        # Match entry_orders_settled's keys and preserve conflicting duplicates.
+        by_id[str(order.get("orderId") or "")].append(order)
+    return by_id
+
+
 def _verify_entry_settlement(
     positions, lineage, history, pending, capture, fills
 ) -> None:
@@ -353,6 +366,7 @@ def _verify_entry_settlement(
         for source in lineage
         for item in source["intents"]
     }
+    history_by_id = _entry_history_by_id(history)
     for position in positions:
         item = items.get(position["intent_id"], {})
         evidence = item.get("entry_evidence") or {}
@@ -389,13 +403,20 @@ def _verify_entry_settlement(
             ids = [entry["order_id"] for entry in expected]
             if len(ids) != len(set(ids)) or set(ids) != set(item["entry_order_ids"]):
                 continue
+            relevant_history = history
+            if history_by_id is not None:
+                relevant_history = [
+                    order
+                    for order_id in ids
+                    for order in history_by_id.get(order_id, [])
+                ]
             if any(
                 int(fill["execTime"]) > history_at
                 for order_id in ids
                 for fill in fills.get(order_id, [])
             ) or any(
                 int(order["updatedTime"]) > history_at
-                for order in (history or [])
+                for order in (relevant_history or [])
                 if order.get("orderId") in ids
             ):
                 continue
@@ -403,7 +424,7 @@ def _verify_entry_settlement(
                 expected,
                 position["symbol"],
                 "Buy" if position["side"] == "LONG" else "Sell",
-                history,
+                relevant_history,
                 pending,
                 fills,
             )

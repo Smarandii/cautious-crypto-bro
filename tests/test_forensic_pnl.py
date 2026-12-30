@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
+from forensic_fixture import settled_entry_fixture
 
 spec = importlib.util.spec_from_file_location(
     "forensic_pnl",
@@ -24,6 +25,55 @@ def _write_jsonl(archive, name, rows) -> None:
         f"forensic/{name}",
         "".join(json.dumps(row) + "\n" for row in rows),
     )
+
+
+@pytest.mark.parametrize(
+    "conflict",
+    [
+        {"orderStatus": "New"},
+        {"orderId": 12},  # The validator compares stringified exchange IDs.
+        {"updatedTime": "invalid"},
+    ],
+)
+def test_history_conflicts_only_block_the_affected_position(tmp_path, conflict):
+    intents = [
+        {
+            "intent_id": symbol,
+            "entry_order_ids": ids,
+            "intent": {"symbol": symbol, "side": "LONG", "stop_loss": "90"},
+        }
+        for symbol, ids in [("AUSDT", ["11", "12"]), ("BUSDT", ["13"])]
+    ]
+    quantities = {"11": "1", "12": "1", "13": "2"}
+    fills = [
+        {
+            "orderId": order_id,
+            "execType": "Trade",
+            "execTime": "1000",
+            "execPrice": "100",
+            "execQty": quantity,
+        }
+        for order_id, quantity in quantities.items()
+    ]
+    rows = settled_entry_fixture(intents, fills, quantities)
+    history = rows["bybit/entry_order_history.jsonl"]
+    # A conflict before the valid second leg must survive. Exact repeats are OK.
+    history.insert(0, history[1] | conflict)
+    history.append(history[-1].copy())
+    bundle = tmp_path / "settlement.zip"
+    with zipfile.ZipFile(bundle, "w") as archive:
+        for name, records in rows.items():
+            _write_jsonl(archive, name, records)
+        _write_jsonl(archive, "analysis/trade_lineage.jsonl", [{"intents": intents}])
+        _write_jsonl(archive, "bybit/executions.jsonl", fills)
+        _write_jsonl(archive, "bybit/closed_pnl.jsonl", [])
+        _write_jsonl(archive, "bybit/transaction_log.jsonl", [])
+
+    positions = analyzer.reconcile(bundle)
+    assert {p["symbol"]: p["entry_settlement_status"] for p in positions} == {
+        "AUSDT": "unresolved",
+        "BUSDT": "settled",
+    }
 
 
 def test_read_open_positions_supports_archives_with_and_without_snapshot(
