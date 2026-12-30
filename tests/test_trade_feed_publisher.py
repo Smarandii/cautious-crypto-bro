@@ -337,6 +337,59 @@ def test_publisher_keeps_private_terminal_evidence_across_temporary_exports(
     )
 
 
+@pytest.mark.integration
+def test_publisher_reads_retained_wallet_only_for_a_new_benchmark_scope(
+    settings, tmp_path, monkeypatch
+):
+    import export_forensic_replay
+    import export_trade_feed
+    from test_btc_benchmark_integration import BenchmarkHTTP, clients, retained
+
+    import cautious_crypto_bro.bybit.client as bybit
+    import cautious_crypto_bro.demo_balance_cache as balance_cache
+
+    http = BenchmarkHTTP()
+    wallet = {"schema_version": 1, "refresh_failed": False, "history": retained(http)}
+    reads = []
+    output = tmp_path / "public.json"
+    first_database = settings.database_path
+    first_database.touch()
+
+    def load_wallet(path, *, api_key, database_path):
+        reads.append(database_path)
+        if database_path != first_database:
+            raise OSError("PRIVATE_WALLET_CANARY")
+        return wallet["history"]
+
+    def export():
+        with clients(http) as (private, market):
+            monkeypatch.setattr(
+                bybit,
+                "BybitClient",
+                lambda url, *_: private if url == bybit.DEMO_BASE_URL else market,
+            )
+            publisher.export_feed(settings, tmp_path / "bundle.zip", output)
+        balance = json.loads(output.with_suffix(".balance.json").read_text())
+        assert balance["history"] == wallet["history"]
+        return balance["benchmark"]
+
+    monkeypatch.setattr(export_forensic_replay, "export_bundle", lambda *a, **k: None)
+    monkeypatch.setattr(export_trade_feed, "build_trade_feed", lambda *a: feed())
+    monkeypatch.setattr(balance_cache, "collect_balance_feed", lambda *a, **k: wallet)
+    monkeypatch.setattr(balance_cache, "retained_balance_history", load_wallet)
+    initial = export()
+    assert initial["history"]["capital"] == "1000"
+    assert export() == initial
+    assert reads == [first_database]
+
+    http.requests.clear()
+    settings.database_path = tmp_path / "other.sqlite3"
+    settings.database_path.touch()
+    assert export() == {"refresh_failed": True, "history": None}
+    assert reads == [first_database, settings.database_path]
+    assert not http.requests
+
+
 @pytest.mark.parametrize("returncode,pending", [(78, False), (1, True)])
 def test_private_evidence_failure_has_an_actionable_redacted_receipt(
     settings, monkeypatch, capsys, returncode, pending
