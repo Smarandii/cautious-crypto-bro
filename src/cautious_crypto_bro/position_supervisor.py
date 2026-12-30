@@ -657,6 +657,8 @@ class PositionSupervisor:
         live_r: Decimal,
         strategy: StrategyV2Policy,
     ) -> AccountStateSummary:
+        # JSON mode preserves decimal scale, just like the SQLite text columns.
+        original = state.model_dump(mode="json")
         previous_position_qty = state.last_position_qty
 
         state, fixed_exit_filled = await self._fill_detector.detect(
@@ -694,16 +696,20 @@ class PositionSupervisor:
             or state.rebalance_needed
         )
 
-        if not should_freeze:
-            return await self._continue_accumulation(
-                state,
-                plan,
-                position,
-                account,
-                reinstall_structure=(structure_missing or position_grew),
-            )
+        if should_freeze:
+            return await self._freeze_entries(state, plan, account, strategy)
 
-        return await self._freeze_entries(state, plan, account, strategy)
+        reinstall_structure = structure_missing or position_grew
+        if not reinstall_structure and state.model_dump(mode="json") == original:
+            return account
+
+        return await self._continue_accumulation(
+            state,
+            plan,
+            position,
+            account,
+            reinstall_structure=reinstall_structure,
+        )
 
     async def _reconcile_after_fixed_exit(
         self,
@@ -919,6 +925,7 @@ class PositionSupervisor:
         live_r: Decimal,
         strategy: StrategyV2Policy,
     ) -> AccountStateSummary:
+        original = state.model_dump(mode="json")
         current_position = position
 
         state, _ = await self._fill_detector.detect(
@@ -980,7 +987,8 @@ class PositionSupervisor:
             }
         )
 
-        await self._save(state)
+        if state.model_dump(mode="json") != original:
+            await self._save(state)
         return account
 
     def _manual_override_reason(

@@ -16,6 +16,7 @@ from cautious_crypto_bro.approval_bot import ApprovalBot
 from cautious_crypto_bro.domain import (
     ApprovalMode,
     IntentStatus,
+    StoreError,
     StrategyStatus,
     TradeExecutionError,
 )
@@ -959,6 +960,61 @@ def test_schema_8_upgrade_preserves_legacy_strategy_and_is_idempotent(tmp_path):
             "FROM position_strategies"
         ).fetchone()
         assert row == (original_id, "OPEN_RISK", None, None, 0)
+
+
+@pytest.mark.parametrize("frozen", [False, True])
+def test_steady_position_skips_unchanged_writes_but_saves_a_new_fill(tmp_path, frozen):
+    async def run():
+        database = tmp_path / "state.db"
+        exchange = Exchange()
+        with executor_for(exchange) as executor:
+            store, intent, _, coordinator, supervisor = await prepare(
+                database, exchange, executor
+            )
+            await coordinator.execute_intent(
+                intent.intent_id, approval_mode=ApprovalMode.MANUAL
+            )
+            exchange.mark = Decimal("106" if frozen else "102")
+            await supervisor.reconcile_once()
+            original = await state_for(store)
+            assert original.entry_frozen is frozen
+            assert original.trailing_active is frozen
+            with sqlite3.connect(database) as db:
+                db.execute(
+                    "CREATE TRIGGER reject_update BEFORE UPDATE ON position_strategies "
+                    "BEGIN SELECT RAISE(ABORT, 'strategy write rejected'); END"
+                )
+
+            for _ in range(2):
+                before = len(exchange.requests)
+                await supervisor.reconcile_once()
+                paths = {path for path, _ in exchange.requests[before:]}
+                assert {"/v5/position/list", "/v5/order/realtime"} <= paths
+                assert await state_for(IntentStore(database)) == original
+
+            # The order history can show a fill before the position snapshot does.
+            first = next(link for link in original.expected_exits if "-t1r" in link)
+            exchange.fill(first)
+            exchange.size = original.last_position_qty
+            with pytest.raises(StoreError, match="strategy write rejected"):
+                await supervisor.reconcile_once()
+            assert await state_for(IntentStore(database)) == original
+
+            with sqlite3.connect(database) as db:
+                db.execute("DROP TRIGGER reject_update")
+            await supervisor.reconcile_once()
+            filled = await state_for(IntentStore(database))
+            assert filled.tp1_done
+            assert filled.last_position_qty == original.last_position_qty
+            assert filled.updated_at > original.updated_at
+
+            # SQLite stores prices as text, including the exchange's decimal scale.
+            exchange.avg = Decimal("100.00")
+            await supervisor.reconcile_once()
+            rescaled = await state_for(IntentStore(database))
+            assert str(rescaled.last_avg_price) == "100.00"
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("partial", [False, True])
