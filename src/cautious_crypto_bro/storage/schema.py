@@ -2,6 +2,21 @@ from __future__ import annotations
 
 LATEST_SCHEMA_VERSION = 17
 
+# Optional indexes for the primary store only. Existing v17 readers can
+# ignore them. Keep isolated worker and intake schemas unchanged.
+RECENT_INTENTS_INDEX = "ix_recent_source_intents"
+# Leading with status gives SQLite an equality search even after ANALYZE.
+# A time-only key can lose to an approval/status scan and a temporary sort.
+EXECUTED_ACTIONS_INDEX = "ix_executed_actions_status_created"
+SIGNAL_CONTEXT_INDEX_SQL = f"""
+CREATE INDEX IF NOT EXISTS {RECENT_INTENTS_INDEX}
+ON intents(channel_id, created_at DESC)
+WHERE status IN ('PENDING', 'EXECUTING', 'EXECUTED');
+CREATE INDEX IF NOT EXISTS {EXECUTED_ACTIONS_INDEX}
+ON position_actions(status, created_at DESC)
+WHERE status = 'EXECUTED';
+"""
+
 SOURCE_CURSOR_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS source_history_cursors (
     channel_id INTEGER PRIMARY KEY,
@@ -125,3 +140,16 @@ CREATE TABLE IF NOT EXISTS entry_reviews (
 );
 """
 LATEST_SCHEMA_SQL += ENTRY_REVIEW_SCHEMA_SQL
+
+# These secondary indexes are optional for correctness. Keep schema 17
+# readable by older binaries and leave isolated worker/intake schemas alone.
+SOURCE_RECOVERY_INDEX = "ix_source_recovery"
+PENDING_REVIEW_INDEX = "ix_pending_entry_reviews"
+RECOVERY_INDEX_SQL = f"""
+CREATE INDEX IF NOT EXISTS {SOURCE_RECOVERY_INDEX}
+ON source_messages(channel_id, updated_at, message_id, status)
+WHERE status <> 'COMPLETED';
+CREATE INDEX IF NOT EXISTS {PENDING_REVIEW_INDEX}
+ON entry_reviews(created_at, channel_id, message_id, symbol)
+WHERE delivered_at IS NULL;
+"""

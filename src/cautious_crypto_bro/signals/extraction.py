@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 from dataclasses import replace
+from functools import cache
 
 from pydantic import ValidationError
 
@@ -321,6 +322,12 @@ def _build_user_text(
     return "\n".join(parts)
 
 
+@cache
+def _intent_schema_json() -> str:
+    # Cache only the static JSON so providers can safely mutate their own copy.
+    return json.dumps(IntentExtraction.model_json_schema())
+
+
 def _evaluation_fingerprint(
     post: IncomingPost,
     *,
@@ -335,7 +342,7 @@ def _evaluation_fingerprint(
         "cache_version": 12,
         "model": model,
         "system_prompt": SYSTEM_PROMPT,
-        "schema": (IntentExtraction.model_json_schema()),
+        "schema": json.loads(_intent_schema_json()),
         "request": {
             "temperature": 0,
             "max_tokens": 1536,
@@ -420,7 +427,7 @@ def _extraction_request(
             position_context=position_context,
         ),
         response_schema_name=("trading_intent_extraction"),
-        response_schema=(IntentExtraction.model_json_schema()),
+        response_schema=json.loads(_intent_schema_json()),
         images=tuple(
             LLMImage(
                 media_type=image.media_type,

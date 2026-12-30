@@ -172,12 +172,12 @@ async def release_settled_reservations(
     if reason is not None:
         return
     async with mutation_lock:
+        reservations = await intake.reserved_symbols(uid)
         settled = []
-        for intent_id, symbol in await intake.reserved_symbols(uid):
-            if await store.position_strategy_is_closed(intent_id, symbol):
-                intent = await store.get_intent(intent_id)
-                if intent is not None and intent.status is IntentStatus.EXECUTED:
-                    settled.append((intent_id, symbol))
+        for intent_id, symbol in await store.closed_position_strategies(reservations):
+            intent = await store.get_intent(intent_id)
+            if intent is not None and intent.status is IntentStatus.EXECUTED:
+                settled.append((intent_id, symbol))
         if not settled:
             return
         account = await executor.account_state()

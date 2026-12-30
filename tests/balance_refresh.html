@@ -1,0 +1,89 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Offline balance refresh regression</title>
+<link rel="stylesheet" href="../docs/style.css">
+<output>Running…</output>
+<section id="daily-balance" class="balance-panel" style="max-width:22rem"></section>
+<script>
+  // Open locally in a browser. All responses and clock readings are synthetic.
+  const capture = "2026-12-30T12:00:00Z";
+  const date = "2026-12-29";
+  const activity = {
+    at: date + "T10:00:00Z", kind: "TRADE", symbol: "SUSDT", side: "Buy",
+    quantity: "1", price: "2", cash_flow: "0", fee: "0", funding: "0", wallet_change: "0",
+  };
+  const feed = {
+    schema_version: 2, refresh_failed: false,
+    history: {as_of: capture, days: [
+      {date, complete: true, balance: "100", change: "0", activity: [activity]},
+      {date: "2026-12-30", complete: false, balance: "100", change: "0", activity: []},
+    ]},
+    benchmark: {refresh_failed: false, history: {
+      as_of: "2026-12-30T11:50:00Z", capital: "100", entry_price: "10",
+      days: [{date, complete: true, price: "10", value: "100"}],
+    }},
+  };
+  let now = Date.parse(capture);
+  Date.now = () => now;
+  let response = feed;
+  let delay = 0;
+  let requests = 0;
+  window.fetch = async () => {
+    requests++;
+    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+    if (!response) throw Error("offline");
+    return {ok: true, json: async () => structuredClone(response)};
+  };
+  const selections = [];
+  window.addEventListener("ccb-balance-day-selected", e => selections.push(e.detail.date));
+</script>
+<script src="../docs/balance.js"></script>
+<script>
+  const find = selector => document.querySelector(selector);
+  const check = (condition, label) => { if (!condition) throw Error(label); };
+  window.addEventListener("load", async () => {
+    const table = find(".trade-table-scroll");
+    const status = () => find("[role=status]").textContent;
+    const btcStale = () => find(".balance-summary").textContent.includes("stale / retained");
+    table.focus();
+    table.scrollLeft = 32;
+    now += 25 * 60000;
+    delay = 125;
+    const pending = refreshDailyBalance();
+    await refreshDailyBalance();
+    check(requests === 2 && table.isConnected, "one pending poll");
+    await pending;
+    delay = 0;
+    check(document.activeElement === table && table.scrollLeft === 32, "focus and scroll");
+    check(selections.length === 1, "no duplicate selection");
+    check(!status().includes("STALE") && btcStale(), "BTC ages first");
+    response = null;
+    now += 6 * 60000;
+    await refreshDailyBalance();
+    check(status().includes("Refresh failed") && status().includes("STALE"), "drop and stale");
+    response = feed;
+    now = Date.parse(capture) - 6 * 60000;
+    await refreshDailyBalance();
+    check(status().includes("STALE") && !btcStale(), "future wallet timestamp");
+    response = {schema_version: 99};
+    await refreshDailyBalance();
+    check(status().includes("failed") && table.isConnected, "unsupported feed retained");
+    response = feed;
+    now = Date.parse(capture);
+    await refreshDailyBalance();
+    check(table.isConnected && !status().includes("failed") && !status().includes("STALE"), "recovery");
+    activity.symbol = "TUSDT";
+    await refreshDailyBalance();
+    check(find("tbody").textContent.includes("TUSDT"), "correction with same timestamp");
+    response = structuredClone(feed);
+    response.history.days[0].activity[0].at = "invalid";
+    await refreshDailyBalance();
+    check(status().includes("failed") && find("tbody").textContent.includes("TUSDT"), "retained after render error");
+    response = feed;
+    await refreshDailyBalance();
+    find("button").dispatchEvent(new KeyboardEvent("keydown", {key: "ArrowRight"}));
+    check(selections.at(-1) === "2026-12-30" && !find("tbody"), "keyboard selection");
+    find("output").textContent = "PASS";
+  });
+  window.addEventListener("unhandledrejection", e => find("output").textContent = "FAIL " + e.reason);
+</script>

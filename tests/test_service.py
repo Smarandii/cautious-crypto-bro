@@ -2,14 +2,18 @@ import asyncio
 from datetime import (
     UTC,
     datetime,
+    timedelta,
 )
 from decimal import Decimal
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call
 
 import pytest
 
 from cautious_crypto_bro.domain import (
+    AccountPnlSyncState,
+    ClosedPnlRecord,
     IncomingPost,
+    Side,
     SignalExtraction,
     SignalPositionContext,
     SourceMessage,
@@ -20,36 +24,62 @@ from cautious_crypto_bro.service import (
 from cautious_crypto_bro.signal_context import (
     SignalContextSnapshot,
 )
+from cautious_crypto_bro.storage import IntentStore
 
 
-def test_periodic_pnl_sync_runs_immediately_and_repeats(monkeypatch) -> None:
+@pytest.mark.integration
+def test_periodic_pnl_sync_saves_history_without_reading_a_summary(
+    tmp_path, monkeypatch
+) -> None:
+    store = IntentStore(tmp_path / "ledger.db")
+    record = ClosedPnlRecord(
+        record_id="BTCUSDT:one",
+        order_id="one",
+        symbol="BTCUSDT",
+        position_side=Side.LONG,
+        closed_pnl=Decimal("3.12"),
+        closed_size=Decimal("0.1"),
+        avg_entry_price=None,
+        avg_exit_price=None,
+        updated_at=datetime.now(UTC),
+    )
+    executor = AsyncMock()
+    executor.closed_pnl_history.side_effect = [ConnectionError(), (record,), (), ()]
     service = SignalService(
-        store=object(),
+        store=store,
         extractor=object(),
         planner=object(),
-        executor=object(),
+        executor=executor,
         approval_bot=object(),
         coordinator=object(),
         context_provider=object(),
     )
-    sync_pnl = AsyncMock(side_effect=[RuntimeError("temporary API failure"), None])
-    monkeypatch.setattr(service, "_sync_account_pnl", sync_pnl)
-    sleep_intervals = []
+    summary = AsyncMock(wraps=store.get_account_pnl_summary)
+    monkeypatch.setattr(store, "get_account_pnl_summary", summary)
+    sleep = AsyncMock(side_effect=[None, None, asyncio.CancelledError])
+    monkeypatch.setattr("cautious_crypto_bro.service.asyncio.sleep", sleep)
 
-    async def stop_after_second_sleep(interval_seconds: int) -> None:
-        sleep_intervals.append(interval_seconds)
-        if len(sleep_intervals) == 2:
-            raise asyncio.CancelledError
+    async def run() -> None:
+        await store.initialize()
+        with pytest.raises(asyncio.CancelledError):
+            await service.run_periodic_account_pnl_sync()
 
-    monkeypatch.setattr(
-        "cautious_crypto_bro.service.asyncio.sleep", stop_after_second_sleep
-    )
+        assert sleep.await_args_list == [call(900)] * 3
+        failed, retry, recent = executor.closed_pnl_history.await_args_list
+        for request in (failed, retry):
+            assert request.args[1] - request.args[0] == timedelta(days=729)
+        assert recent.args[0] == retry.args[1] - timedelta(days=1)
+        assert await store.get_account_pnl_sync_state() == AccountPnlSyncState(
+            history_start_at=retry.args[0], last_synced_at=recent.args[1]
+        )
+        summary.assert_not_awaited()
 
-    with pytest.raises(asyncio.CancelledError):
-        asyncio.run(service.run_periodic_account_pnl_sync())
+        direct = await service._sync_account_pnl()
+        summary.assert_awaited_once()
+        assert direct.record_count == 1
+        assert direct.realized_pnl == record.closed_pnl
 
-    assert sync_pnl.await_count == 2
-    assert sleep_intervals == [900, 900]
+    asyncio.run(run())
 
 
 def post() -> IncomingPost:

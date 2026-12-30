@@ -261,6 +261,11 @@ class PositionActionRepositoryImpl(SharedRepositoryMixin, _Store):
         *,
         limit: int = 100,
     ) -> tuple[PositionActionIntent, ...]:
+        """Filter closes after limiting the most recent executed actions.
+
+        Equal timestamps follow ascending rowid across all approval modes.
+        This keeps ANALYZE from changing which actions fall inside the limit.
+        """
         if limit <= 0:
             raise ValueError("limit must be positive")
 
@@ -268,14 +273,11 @@ class PositionActionRepositoryImpl(SharedRepositoryMixin, _Store):
             """
             SELECT payload_json, status
             FROM position_actions
-            WHERE status = ?
-            ORDER BY created_at DESC
+            WHERE status = 'EXECUTED'
+            ORDER BY created_at DESC, rowid ASC
             LIMIT ?
             """,
-            (
-                IntentStatus.EXECUTED.value,
-                limit,
-            ),
+            (limit,),
             many=True,
             row_factory=True,
         )

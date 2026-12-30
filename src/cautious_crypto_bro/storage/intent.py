@@ -201,26 +201,22 @@ class IntentRepositoryImpl(SharedRepositoryMixin, _Store):
         *,
         limit: int = 50,
     ) -> tuple[TradingIntent, ...]:
+        """Order equal timestamps by ascending rowid before applying the limit."""
         if limit <= 0:
             raise ValueError("limit must be positive")
 
+        # SQLite needs the literal IN list to match the partial index.
         rows = await self._fetch(
             """
             SELECT payload_json, status
             FROM intents
             WHERE
                 channel_id = ?
-                AND status IN (?, ?, ?)
-            ORDER BY created_at DESC
+                AND status IN ('PENDING', 'EXECUTING', 'EXECUTED')
+            ORDER BY created_at DESC, rowid ASC
             LIMIT ?
             """,
-            (
-                channel_id,
-                IntentStatus.PENDING.value,
-                IntentStatus.EXECUTING.value,
-                IntentStatus.EXECUTED.value,
-                limit,
-            ),
+            (channel_id, limit),
             many=True,
             row_factory=True,
         )
