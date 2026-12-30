@@ -3,6 +3,7 @@ let lastBalanceFeed;
 let updateBalanceStatus;
 let balanceRefreshPending = false;
 let balanceChartObserver;
+let renderedActivityDay;
 
 function balanceIsStale(captured) {
   const age = Date.now() - captured;
@@ -32,8 +33,16 @@ function renderDailyBalance(feed, refreshFailed = false) {
     ".balance-chart-scroll",
   )?.scrollLeft;
   const priorBenchmarkMethod = section.querySelector(".benchmark-method")?.open;
-  section.replaceChildren();
-  const add = (tag, text, parent = section) => {
+  // Keep the detail region connected so a chart update preserves its focus and scroll.
+  let overview = section.querySelector(".balance-overview");
+  if (!overview) {
+    overview = document.createElement("div");
+    overview.className = "balance-overview";
+    section.replaceChildren(overview);
+  } else {
+    overview.replaceChildren();
+  }
+  const add = (tag, text, parent = overview) => {
     const element = document.createElement(tag);
     element.textContent = text;
     parent.append(element);
@@ -52,7 +61,7 @@ function renderDailyBalance(feed, refreshFailed = false) {
     value == null
       ? "Unavailable"
       : `${Number(value) > 0 ? "+" : ""}${number(value, 8)}`;
-  add("p", "BYBIT DEMO · ACCOUNT", section).className = "balance-eyebrow";
+  add("p", "BYBIT DEMO · ACCOUNT").className = "balance-eyebrow";
   add("h2", "Daily wallet balance");
   add(
     "p",
@@ -70,7 +79,10 @@ function renderDailyBalance(feed, refreshFailed = false) {
     );
   }
   updateWalletStatus(refreshFailed);
+  let detail = section.querySelector(".balance-detail");
   if (!history || !Array.isArray(history.days) || !history.days.length) {
+    detail?.remove();
+    renderedActivityDay = undefined;
     add("p", "Daily balance unavailable. No historical values inferred.");
     const point = feed?.benchmark?.history?.days?.at(-1);
     if (point)
@@ -224,9 +236,12 @@ function renderDailyBalance(feed, refreshFailed = false) {
       previous = point;
     }
   }
-  const detail = add("div", "");
-  detail.className = "balance-detail";
-  detail.id = "balance-day-detail";
+  if (!detail) {
+    detail = add("div", "", section);
+    detail.className = "balance-detail";
+    detail.id = "balance-day-detail";
+    renderedActivityDay = undefined;
+  }
 
   function showDay(date, focus = false) {
     selectedBalanceDate = date;
@@ -292,6 +307,17 @@ function renderDailyBalance(feed, refreshFailed = false) {
       }
     });
     drawBenchmark();
+    if (
+      day.balance != null &&
+      renderedActivityDay?.date === date &&
+      (renderedActivityDay === day ||
+        JSON.stringify(renderedActivityDay.activity) === JSON.stringify(day.activity))
+    ) {
+      renderedActivityDay = day;
+      return;
+    }
+    // A failed row render must never leave a partial table marked as complete.
+    renderedActivityDay = undefined;
     detail.replaceChildren();
     add("h3", `Trades and account activity · ${date}`, detail);
     if (day.balance == null) {
@@ -362,6 +388,7 @@ function renderDailyBalance(feed, refreshFailed = false) {
       ])
         add("td", value, row);
     }
+    renderedActivityDay = day;
   }
 
   days.forEach((day, index) => {
