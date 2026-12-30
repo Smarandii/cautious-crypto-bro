@@ -46,6 +46,23 @@ uv run pytest -q --cov-report=html
 Default pytest uses offline/mocked boundaries and real temporary SQLite.
 Live Demo testing is opt-in; passing tests does not prove complete reliability.
 
+## Runtime performance and recovery
+
+The primary store installs four optional indexes for source recovery, pending
+reviews, recent intents and executed actions. The schema version stays at 17.
+Allow extra disk space and a writer lock on the first startup. If setup fails,
+check storage and writer contention before retrying. Keep the existing database.
+The previous build can read it with these indexes present.
+
+Run `uv run pytest -q -n 0 --no-cov tests/test_recovery_indexes.py
+tests/test_signal_context_indexes.py` to check lookup work, rollback, repair
+and reopens under a writer. Equal timestamps use ascending row IDs before the
+limit, so ties can differ from an older database's implicit query order.
+
+Open `tests/balance_refresh.html` in a browser for the offline UI regression.
+It should show `PASS` after testing focus and scroll retention, stale data,
+disconnects and corrections with an unchanged capture timestamp.
+
 ## Test boundaries
 
 Prefer workflow integration tests for delivery, persistence, execution, and
