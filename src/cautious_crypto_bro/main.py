@@ -247,6 +247,7 @@ async def _build_runtime(
         defer_unavailable_messages=defer_unavailable_messages,
         load_history_cursor=store.get_source_history_cursor,
         save_history_cursor=store.save_source_history_cursor,
+        checkpoint_completed_history=store.checkpoint_completed_history,
         source_completed=store.source_completed,
         source_failed=store.source_failed,
     )
