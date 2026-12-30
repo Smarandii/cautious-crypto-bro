@@ -44,18 +44,45 @@ def build_trade_feed(database, bundle: Path, risk: dict) -> dict:
             "risk_per_trade_pct": float(policy[0]) if policy else None,
         },
     }
-    while True:
-        try:
-            return public_feed_from_snapshot(snapshot)
-        except ValueError as exc:
-            if (
-                str(exc) != "Public feed exceeds dispatch payload budget"
-                or not history["rows"]
-            ):
-                raise
-            history["rows"].pop()
-            history["limit"] = max(1, len(history["rows"]))
-            history["omitted_count"] = history["total_completed"] - len(history["rows"])
+    # Validate every row before considering a shorter history.
+    full_feed = _feed_if_fits(snapshot)
+    if full_feed is not None:
+        return full_feed
+
+    # Each row adds more bytes than omitted_count can save when it loses a digit.
+    # Try dropping just one row first, then bisect for the largest fitting prefix.
+    rows = history["rows"]
+    low, high = 0, len(rows) - 1
+    keep = high
+    best = None
+    while low <= high:
+        snapshot["trade_history"] = {
+            **history,
+            "rows": rows[:keep],
+            "limit": max(1, keep),
+            "omitted_count": history["total_completed"] - keep,
+        }
+        feed = _feed_if_fits(snapshot)
+        if feed is None:
+            high = keep - 1
+        else:
+            best = feed
+            low = keep + 1
+        keep = (low + high) // 2
+    assert best is not None  # An oversized empty history raises in _feed_if_fits.
+    return best
+
+
+def _feed_if_fits(snapshot: dict) -> dict | None:
+    try:
+        return public_feed_from_snapshot(snapshot)
+    except ValueError as exc:
+        if (
+            str(exc) != "Public feed exceeds dispatch payload budget"
+            or not snapshot["trade_history"]["rows"]
+        ):
+            raise
+        return None
 
 
 def main() -> None:
