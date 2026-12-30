@@ -4,6 +4,7 @@ import sqlite3
 from collections.abc import Sequence
 from datetime import datetime
 from decimal import Decimal
+from itertools import batched
 
 from ..domain import AccountPnlSummary, AccountPnlSyncState, ClosedPnlRecord, StoreError
 from ._connection import _Store, sqlite_connection
@@ -18,8 +19,7 @@ class PnlRepositoryImpl(_Store):
             return
 
         async with sqlite_connection(self._database_path) as db:
-            await db.executemany(
-                """
+            sql = """
                 INSERT INTO account_closed_pnl(
                     record_id,
                     order_id,
@@ -56,30 +56,33 @@ class PnlRepositoryImpl(_Store):
                         excluded.closed_at,
                     synced_at =
                         CURRENT_TIMESTAMP
-                """,
-                [
+                """
+            # Snapshot mutable inputs before yielding. Format each batch in the
+            # caller's decimal context, not on the SQLite worker thread.
+            rows = (
+                (
+                    record.record_id,
+                    record.order_id,
+                    record.symbol,
+                    record.position_side.value,
+                    str(record.closed_pnl),
+                    str(record.closed_size),
                     (
-                        record.record_id,
-                        record.order_id,
-                        record.symbol,
-                        record.position_side.value,
-                        str(record.closed_pnl),
-                        str(record.closed_size),
-                        (
-                            str(record.avg_entry_price)
-                            if record.avg_entry_price is not None
-                            else None
-                        ),
-                        (
-                            str(record.avg_exit_price)
-                            if record.avg_exit_price is not None
-                            else None
-                        ),
-                        (record.updated_at.isoformat()),
-                    )
-                    for record in records
-                ],
+                        str(record.avg_entry_price)
+                        if record.avg_entry_price is not None
+                        else None
+                    ),
+                    (
+                        str(record.avg_exit_price)
+                        if record.avg_exit_price is not None
+                        else None
+                    ),
+                    record.updated_at.isoformat(),
+                )
+                for record in tuple(records)
             )
+            for batch in batched(rows, 1_024):
+                await db.executemany(sql, batch)
 
             await db.commit()
 
