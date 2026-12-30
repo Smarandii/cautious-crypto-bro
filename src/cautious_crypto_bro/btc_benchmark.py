@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import json
 import os
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -162,15 +163,17 @@ def collect_benchmark(
     *,
     api_key: str,
     database_path: Path,
-    retained_wallet: dict | None,
+    retained_wallet: dict | Callable[[], dict | None] | None,
 ) -> dict:
-    """Retain an account-bound baseline and independent last-success timestamp."""
+    """Load wallet evidence only when establishing an account-bound baseline."""
     scope = hmac.digest(
         api_key.encode(),
         (DEMO_BASE_URL + "\0" + str(database_path.resolve())).encode(),
         "sha256",
     ).hex()
     saved = _retained_benchmark(path, scope)
+    if callable(retained_wallet):
+        retained_wallet = retained_wallet() if saved is None else None
     try:
         time = market.public_get("/v5/market/time")["time"]
         if type(time) is not int:
