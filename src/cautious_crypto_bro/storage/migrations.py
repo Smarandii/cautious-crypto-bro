@@ -9,6 +9,7 @@ from .schema import (
     LATEST_SCHEMA_SQL,
     LATEST_SCHEMA_VERSION,
     PLANNING_CANDIDATE_SCHEMA_SQL,
+    RECOVERY_INDEX_SQL,
     RECOVERY_NOTICE_SCHEMA_SQL,
     SOURCE_CURSOR_SCHEMA_SQL,
     SOURCE_DECISION_SCHEMA_SQL,
@@ -108,6 +109,7 @@ async def initialize_database(database_path: Path) -> None:
         version = int(row[0]) if row is not None else 0
 
         if version == LATEST_SCHEMA_VERSION:
+            await db.executescript("BEGIN;\n" + RECOVERY_INDEX_SQL + "COMMIT;")
             return
 
         if version in {4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}:
@@ -134,6 +136,7 @@ async def initialize_database(database_path: Path) -> None:
                 await db.executescript(
                     "BEGIN IMMEDIATE;\n"
                     + migration_sql
+                    + RECOVERY_INDEX_SQL
                     + f"\nPRAGMA user_version = {LATEST_SCHEMA_VERSION};\n"
                 )
                 cursor = await db.execute("PRAGMA foreign_key_check")
@@ -171,6 +174,7 @@ async def initialize_database(database_path: Path) -> None:
             await db.executescript(
                 "BEGIN IMMEDIATE;\n"
                 + LATEST_SCHEMA_SQL
+                + RECOVERY_INDEX_SQL
                 + f"\nPRAGMA user_version = {LATEST_SCHEMA_VERSION};\n"
                 + "COMMIT;"
             )

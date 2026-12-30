@@ -125,3 +125,14 @@ CREATE TABLE IF NOT EXISTS entry_reviews (
 );
 """
 LATEST_SCHEMA_SQL += ENTRY_REVIEW_SCHEMA_SQL
+
+# These secondary indexes are optional for correctness. Keep schema 17
+# readable by older binaries and leave isolated worker/intake schemas alone.
+RECOVERY_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS ix_source_recovery
+ON source_messages(channel_id, updated_at, message_id, status)
+WHERE status <> 'COMPLETED';
+CREATE INDEX IF NOT EXISTS ix_pending_entry_reviews
+ON entry_reviews(created_at, channel_id, message_id, symbol)
+WHERE delivered_at IS NULL;
+"""

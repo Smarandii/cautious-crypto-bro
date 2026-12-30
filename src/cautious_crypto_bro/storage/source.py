@@ -101,7 +101,7 @@ class SourceRepositoryImpl(_Store):
         rows = await self._fetch(
             """
             SELECT message_id FROM source_messages
-            WHERE channel_id = ? AND (
+            WHERE channel_id = ? AND status <> 'COMPLETED' AND (
                 status = 'FAILED'
                 OR (status = 'UNAVAILABLE'
                     AND updated_at <= datetime('now', '-1 day'))
@@ -505,7 +505,8 @@ class SourceRepositoryImpl(_Store):
                     last_error = ?,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE
-                    status = 'PROCESSING'
+                    -- Match the partial index predicate explicitly for SQLite.
+                    status <> 'COMPLETED' AND status = 'PROCESSING'
                     AND updated_at <= datetime('now', ?)
                 """,
                 (

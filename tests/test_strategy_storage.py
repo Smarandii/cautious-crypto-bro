@@ -145,11 +145,12 @@ def migrate_from(
 
     with sqlite3.connect(database) as db:
         create_legacy_policy(db)
-        # Policy-focused fixtures include the legacy execution tables read
-        # by the interrupted-notice backfill.
+        # Include the columns used by notice backfill and source recovery.
         db.executescript("""
             CREATE TABLE intents(intent_id TEXT PRIMARY KEY, status TEXT, error TEXT);
             CREATE TABLE position_actions(action_id TEXT PRIMARY KEY, status TEXT, error TEXT);
+            CREATE TABLE source_messages(channel_id INTEGER, message_id INTEGER,
+                                          status TEXT, updated_at TEXT);
         """)
 
         if version >= 5:
