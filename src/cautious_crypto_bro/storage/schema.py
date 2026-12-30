@@ -17,6 +17,11 @@ ON position_actions(status, created_at DESC)
 WHERE status = 'EXECUTED';
 """
 
+ZONE_ORDERS_INDEX = "ix_zone_orders_zone"
+ZONE_ORDERS_INDEX_SQL = f"""
+CREATE INDEX IF NOT EXISTS {ZONE_ORDERS_INDEX} ON zone_orders(zone_id);
+"""
+
 SOURCE_CURSOR_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS source_history_cursors (
     channel_id INTEGER PRIMARY KEY,

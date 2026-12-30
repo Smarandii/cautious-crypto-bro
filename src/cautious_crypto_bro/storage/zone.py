@@ -18,6 +18,31 @@ from ..domain import (
 from ..zone_ledger import ZoneExecution, ZoneOrder
 from ._connection import _Store, sqlite_connection
 
+_GROUP_ORDERS = (
+    "SELECT o.payload_json FROM zone_orders o "
+    "JOIN zone_allocations z USING(zone_id) WHERE z.group_id=?"
+)
+_GROUP_EXECUTIONS = (
+    "SELECT e.payload_json FROM zone_executions e JOIN zone_orders o USING(order_id) "
+    "JOIN zone_allocations z USING(zone_id) WHERE z.group_id=?"
+)
+
+
+async def _group_payloads(
+    db: aiosqlite.Connection, group_id: UUID, sql: str, rowid: str
+) -> list[str]:
+    # An indexed join groups rows by zone or order. Preserve ledger order
+    # for the public bindings, native stop coverage and Decimal summation.
+    params = (str(group_id),)
+    try:
+        cursor = await db.execute(f"{sql} ORDER BY {rowid}", params)
+    except aiosqlite.OperationalError as exc:
+        # A custom view or WITHOUT ROWID table only supports the original read.
+        if str(exc) != f"no such column: {rowid}":
+            raise
+        cursor = await db.execute(sql, params)
+    return [row[0] for row in await cursor.fetchall()]
+
 
 def _order_matches_binding(order: AccountOrder, binding: ZoneOrder, side: Side) -> bool:
     opening = binding.role == "ENTRY"
@@ -409,15 +434,8 @@ class ZoneLedgerRepositoryImpl(_Store):
         async with sqlite_connection(self._database_path) as db:
             await db.execute("PRAGMA query_only=ON")
             await db.execute("BEGIN")
-            cursor = await db.execute(
-                "SELECT o.payload_json FROM zone_orders o "
-                "JOIN zone_allocations z USING(zone_id) WHERE z.group_id=?",
-                (str(group_id),),
-            )
-            orders = tuple(
-                ZoneOrder.model_validate_json(row[0]) for row in await cursor.fetchall()
-            )
-        return orders
+            payloads = await _group_payloads(db, group_id, _GROUP_ORDERS, "o.rowid")
+            return tuple(ZoneOrder.model_validate_json(payload) for payload in payloads)
 
     async def zone_order_symbols(self) -> dict[str, tuple[UUID, ...]]:
         """Group ids per symbol, only for groups with confirmed bindings."""
@@ -470,20 +488,11 @@ class ZoneLedgerRepositoryImpl(_Store):
                 (str(group_id),),
             )
             zones = [(row[0], row[1]) for row in await cursor.fetchall()]
-            cursor = await db.execute(
-                "SELECT o.payload_json FROM zone_orders o JOIN zone_allocations z USING(zone_id) WHERE z.group_id=?",
-                (str(group_id),),
-            )
-            orders = [
-                ZoneOrder.model_validate_json(row[0]) for row in await cursor.fetchall()
-            ]
-            cursor = await db.execute(
-                "SELECT e.payload_json FROM zone_executions e JOIN zone_orders o USING(order_id) JOIN zone_allocations z USING(zone_id) WHERE z.group_id=?",
-                (str(group_id),),
-            )
+            payloads = await _group_payloads(db, group_id, _GROUP_ORDERS, "o.rowid")
+            orders = [ZoneOrder.model_validate_json(payload) for payload in payloads]
+            payloads = await _group_payloads(db, group_id, _GROUP_EXECUTIONS, "e.rowid")
             executions = [
-                ZoneExecution.model_validate_json(row[0])
-                for row in await cursor.fetchall()
+                ZoneExecution.model_validate_json(payload) for payload in payloads
             ]
         balances, issues = _zone_balances(zones, orders, executions)
         total_quantity = sum(

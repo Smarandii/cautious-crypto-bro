@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import aiosqlite
+
 from ..domain import StoreError
 from ._connection import sqlite_connection
 from .schema import (
@@ -20,6 +22,8 @@ from .schema import (
     SOURCE_RECOVERY_INDEX,
     ZONE_HISTORY_SCHEMA_SQL,
     ZONE_LEDGER_SCHEMA_SQL,
+    ZONE_ORDERS_INDEX,
+    ZONE_ORDERS_INDEX_SQL,
 )
 
 MIGRATION_4_TO_5_SQL = "\nCREATE TABLE IF NOT EXISTS position_strategies (\n    strategy_id TEXT PRIMARY KEY,\n    symbol TEXT NOT NULL,\n    side TEXT NOT NULL,\n    status TEXT NOT NULL,\n    entry_frozen INTEGER NOT NULL DEFAULT 0,\n    base_position_qty TEXT,\n    last_position_qty TEXT,\n    last_avg_price TEXT,\n    tp1_done INTEGER NOT NULL DEFAULT 0,\n    tp2_done INTEGER NOT NULL DEFAULT 0,\n    tp3_done INTEGER NOT NULL DEFAULT 0,\n    trailing_active INTEGER NOT NULL DEFAULT 0,\n    exit_revision INTEGER NOT NULL DEFAULT 0,\n    rebalance_needed INTEGER NOT NULL DEFAULT 0,\n    created_at TEXT NOT NULL,\n    updated_at TEXT NOT NULL\n);\n\nCREATE INDEX IF NOT EXISTS ix_position_strategies_active\nON position_strategies(status, symbol);\n"
@@ -66,7 +70,38 @@ ALTER TABLE zone_orders_v14 RENAME TO zone_orders;
 
 
 ISOLATED_DEMO_SCHEMA_VERSION = 18
-PRIMARY_INDEX_SQL = RECOVERY_INDEX_SQL + SIGNAL_CONTEXT_INDEX_SQL
+
+
+async def _missing_primary_indexes(db: aiosqlite.Connection, version: int) -> str:
+    cursor = await db.execute(
+        "SELECT lower(name) FROM sqlite_master WHERE type='index' "
+        "OR (type IN ('table','view') AND name=? COLLATE NOCASE)",
+        (ZONE_ORDERS_INDEX,),
+    )
+    existing = {name for (name,) in await cursor.fetchall()}
+    sql = ""
+    if not {SOURCE_RECOVERY_INDEX, PENDING_REVIEW_INDEX} <= existing:
+        sql += RECOVERY_INDEX_SQL
+    if not {RECENT_INTENTS_INDEX, EXECUTED_ACTIONS_INDEX} <= existing:
+        sql += SIGNAL_CONTEXT_INDEX_SQL
+    if ZONE_ORDERS_INDEX in existing:
+        return sql
+
+    # Earlier migrations create or replace zone_orders. Only change the
+    # join plan where both bindings and fills can be read in rowid order.
+    if version >= 14:
+        cursor = await db.execute("PRAGMA main.table_list")
+        tables = {
+            row[1].lower()
+            for row in await cursor.fetchall()
+            if row[2] == "table" and not row[4]  # WITHOUT ROWID flag
+        }
+        if not {"zone_orders", "zone_executions"} <= tables:
+            return sql
+        cursor = await db.execute("PRAGMA table_info(zone_orders)")
+        if not any(row[1].lower() == "zone_id" for row in await cursor.fetchall()):
+            return sql
+    return ZONE_ORDERS_INDEX_SQL + sql
 
 
 async def initialize_isolated_demo_database(database_path: Path, uid: int) -> None:
@@ -113,23 +148,13 @@ async def initialize_database(database_path: Path) -> None:
         cursor = await db.execute("PRAGMA user_version")
         row = await cursor.fetchone()
         version = int(row[0]) if row is not None else 0
+        index_sql = await _missing_primary_indexes(db, version)
 
         if version == LATEST_SCHEMA_VERSION:
             # Reopen without a writer lock. If setup is needed, acquire it
             # before the first CREATE so a competing writer can finish first.
-            cursor = await db.execute(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN (?, ?, ?, ?)",
-                (
-                    SOURCE_RECOVERY_INDEX,
-                    PENDING_REVIEW_INDEX,
-                    RECENT_INTENTS_INDEX,
-                    EXECUTED_ACTIONS_INDEX,
-                ),
-            )
-            if await cursor.fetchone() != (4,):
-                await db.executescript(
-                    "BEGIN IMMEDIATE;\n" + PRIMARY_INDEX_SQL + "COMMIT;"
-                )
+            if index_sql:
+                await db.executescript("BEGIN IMMEDIATE;\n" + index_sql + "COMMIT;")
             return
 
         if version in {4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}:
@@ -156,7 +181,7 @@ async def initialize_database(database_path: Path) -> None:
                 await db.executescript(
                     "BEGIN IMMEDIATE;\n"
                     + migration_sql
-                    + PRIMARY_INDEX_SQL
+                    + index_sql
                     + f"\nPRAGMA user_version = {LATEST_SCHEMA_VERSION};\n"
                 )
                 cursor = await db.execute("PRAGMA foreign_key_check")
@@ -194,7 +219,7 @@ async def initialize_database(database_path: Path) -> None:
             await db.executescript(
                 "BEGIN IMMEDIATE;\n"
                 + LATEST_SCHEMA_SQL
-                + PRIMARY_INDEX_SQL
+                + index_sql
                 + f"\nPRAGMA user_version = {LATEST_SCHEMA_VERSION};\n"
                 + "COMMIT;"
             )
