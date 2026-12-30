@@ -131,6 +131,53 @@ def test_global_query_budget_is_fair_and_recent_windows_repeat(tmp_path):
     asyncio.run(run())
 
 
+def test_large_history_queue_advances_in_budget_order_across_restart(tmp_path):
+    async def run():
+        database = tmp_path / "large.sqlite3"
+        store = IntentStore(database)
+        await store.initialize()
+        now = int(datetime(2026, 10, 29, 12, tzinfo=UTC).timestamp() * 1000)
+        symbols = tuple(f"TEST{i:04}USDT" for i in range(1000))
+        first = await store.prepare_zone_history_queries(symbols[::-1], now)
+        second = await IntentStore(database).prepare_zone_history_queries(
+            symbols, now + 1
+        )
+        assert [(q.symbol, q.lane) for q in first] == [
+            (s, "recent") for s in symbols[:4]
+        ]
+        assert [(q.symbol, q.lane) for q in second] == [
+            (s, "recent") for s in symbols[4:8]
+        ]
+        with closing(sqlite3.connect(database)) as db:
+            assert db.execute(
+                "SELECT lane, count(*) FROM zone_history_queries GROUP BY lane ORDER BY lane"
+            ).fetchall() == [("archive", 1000), ("recent", 1000)]
+
+    asyncio.run(run())
+
+
+def test_history_budget_excludes_removed_symbols_and_ineligible_archives(tmp_path):
+    async def run():
+        database = tmp_path / "eligible.sqlite3"
+        store = IntentStore(database)
+        await store.initialize()
+        created = datetime(2026, 10, 29, 12, tzinfo=UTC)
+        now = int(created.timestamp() * 1000)
+        await store.prepare_zone_history_queries(("BTCUSDT", "OLDUSDT"), now)
+        # A newly registered BTC allocation narrows its history to the recent lane.
+        await zones(database, created_at=created)
+        queries = await store.prepare_zone_history_queries(
+            ("ETHUSDT", "BTCUSDT", "ETHUSDT"), now + HISTORY_QUERY_INTERVAL_MS
+        )
+        assert [(q.symbol, q.lane) for q in queries] == [
+            ("ETHUSDT", "recent"),
+            ("ETHUSDT", "archive"),
+            ("BTCUSDT", "recent"),
+        ]
+
+    asyncio.run(run())
+
+
 def test_persistent_page_budget_never_claims_an_infinite_history_complete(tmp_path):
     async def run():
         database = tmp_path / "page-budget.sqlite3"
