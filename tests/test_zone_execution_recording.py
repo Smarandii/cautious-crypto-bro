@@ -355,10 +355,69 @@ def test_direction_conflict_halts_the_group_without_losing_evidence(tmp_path) ->
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("failure", ["conflicting-id", "cancel"])
-def test_group_replay_rolls_back_partial_fills_and_retries(
-    tmp_path, monkeypatch, failure
+@pytest.mark.parametrize("failure", ["wrong-side", "conflicting-id", "retained-id"])
+@pytest.mark.parametrize("full_retry", [False, True])
+def test_execution_conflict_preserves_only_the_valid_prefix(
+    tmp_path, failure, full_retry
 ):
+    async def run():
+        database = tmp_path / "conflict.sqlite3"
+        store, group, plans = await zones(database)
+        await _bind_entries(store, group, plans)
+        order = f"id-{plans[0].intent_id.hex[:6]}-e1"
+        timestamp = int(datetime.now(UTC).timestamp() * 1000) - 1000
+        first = _row("a", order, "Buy", "0.1", "0", "100", timestamp)
+        second = _row("b", order, "Buy", "0.2", "0", "100", timestamp)
+        gateway = RecordingGateway([second])
+        if failure == "retained-id":
+            await _supervisor(store, gateway).reconcile_once()
+            _make_replay_due(store)
+
+        expected = [("a", D("0.1"))]
+        if failure == "wrong-side":
+            page = [first, {**second, "side": "Sell"}]
+            reason = "direction"
+        else:
+            page = [first, second] if failure == "conflicting-id" else [first]
+            page.append({**second, "execQty": "0.4"})
+            reason = "identity conflicts"
+            expected.append(("b", D("0.2")))
+
+        gateway.execution_rows["BTCUSDT"] = page
+        with closing(sqlite3.connect(database)) as db:
+            progress = "SELECT completed_end_ms FROM zone_history_queries"
+            previous = db.execute(progress).fetchone()
+            await _supervisor(store, gateway).reconcile_once()
+            assert db.execute(progress).fetchone() == (previous or (None,))
+            cursor, error = db.execute(
+                "SELECT cursor,last_error FROM zone_history_queries"
+            ).fetchone()
+            assert cursor == "" and reason in error
+
+        restarted = IntentStore(database)
+        rows = await _recorded_rows(restarted, group)
+        assert sorted((r.execution_id, r.quantity) for r in rows) == expected
+
+        # A later read may no longer include the first fill.
+        gateway.execution_rows["BTCUSDT"] = [first, second] if full_retry else [second]
+        _make_replay_due(restarted)
+        await _supervisor(restarted, gateway).reconcile_once()
+        rows = await _recorded_rows(restarted, group)
+        assert sorted((r.execution_id, r.quantity) for r in rows) == [
+            ("a", D("0.1")),
+            ("b", D("0.2")),
+        ]
+        with closing(sqlite3.connect(database)) as db:
+            completed, error = db.execute(
+                "SELECT completed_end_ms,last_error FROM zone_history_queries"
+            ).fetchone()
+            assert completed is not None and error is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["storage", "cancel"])
+def test_group_replay_rolls_back_interrupted_writes(tmp_path, monkeypatch, failure):
     async def run():
         database = tmp_path / "partial.sqlite3"
         store, group, plans = await zones(database)
@@ -370,22 +429,23 @@ def test_group_replay_rolls_back_partial_fills_and_retries(
         gateway = RecordingGateway([first, second])
         supervisor = _supervisor(store, gateway)
 
-        if failure == "conflicting-id":
-            gateway.execution_rows["BTCUSDT"].append({**second, "execQty": "0.3"})
-            await supervisor.reconcile_once()
-        else:
-            execute = aiosqlite.Connection.execute
+        execute = aiosqlite.Connection.execute
 
-            async def interrupt_second_insert(db, sql, *args):
-                result = await execute(db, sql, *args)
-                if "INSERT INTO zone_executions" in sql and args[0][0] == "b":
+        async def interrupt_second_insert(db, sql, *args):
+            result = await execute(db, sql, *args)
+            if "INSERT INTO zone_executions" in sql and args[0][0] == "b":
+                if failure == "cancel":
                     raise asyncio.CancelledError
-                return result
+                raise sqlite3.OperationalError("synthetic write failure")
+            return result
 
-            with monkeypatch.context() as patch:
-                patch.setattr(aiosqlite.Connection, "execute", interrupt_second_insert)
+        with monkeypatch.context() as patch:
+            patch.setattr(aiosqlite.Connection, "execute", interrupt_second_insert)
+            if failure == "cancel":
                 with pytest.raises(asyncio.CancelledError):
                     await supervisor.reconcile_once()
+            else:
+                await supervisor.reconcile_once()
 
         assert await _recorded_rows(store, group) == []
         with closing(sqlite3.connect(database)) as db:
@@ -393,8 +453,8 @@ def test_group_replay_rolls_back_partial_fills_and_retries(
                 "SELECT last_error,completed_end_ms FROM zone_history_queries WHERE lane='recent'"
             ).fetchone()
             assert completed is None
-            if failure == "conflicting-id":
-                assert "identity conflicts" in error
+            if failure == "storage":
+                assert "synthetic write failure" in error
 
         gateway.execution_rows["BTCUSDT"] = [second, first, first]
         _make_replay_due(store)

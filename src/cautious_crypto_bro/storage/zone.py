@@ -238,9 +238,9 @@ def _native_stop_snapshot(
     }
 
 
-async def _record_zone_execution(
+async def _is_new_zone_execution(
     db: aiosqlite.Connection, execution: ZoneExecution
-) -> None:
+) -> bool:
     cursor = await db.execute(
         "SELECT o.payload_json,g.side FROM zone_orders o "
         "JOIN zone_allocations z USING(zone_id) JOIN zone_groups g USING(group_id) "
@@ -268,20 +268,11 @@ async def _record_zone_execution(
         (execution.execution_id,),
     )
     old = await cursor.fetchone()
-    if old is not None:
-        if ZoneExecution.model_validate_json(old[0]) != execution:
-            raise StoreError(
-                "Exchange execution identity conflicts with retained evidence"
-            )
-    else:
-        await db.execute(
-            "INSERT INTO zone_executions(execution_id,order_id,payload_json) VALUES (?,?,?)",
-            (
-                execution.execution_id,
-                execution.order_id,
-                execution.model_dump_json(),
-            ),
-        )
+    if old is None:
+        return True
+    if ZoneExecution.model_validate_json(old[0]) != execution:
+        raise StoreError("Exchange execution identity conflicts with retained evidence")
+    return False
 
 
 class ZoneLedgerRepositoryImpl(_Store):
@@ -394,14 +385,29 @@ class ZoneLedgerRepositoryImpl(_Store):
     async def record_zone_execution_batch(
         self, executions: Sequence[ZoneExecution]
     ) -> None:
-        """Commit one group's fills from a bounded history page together."""
+        """Commit verified fills in order, stopping at the first ledger conflict."""
         if not executions:
             return
         async with sqlite_connection(self._database_path) as db:
             await db.execute("PRAGMA foreign_keys=ON")
             await db.execute("BEGIN IMMEDIATE")
             for execution in executions:
-                await _record_zone_execution(db, execution)
+                try:
+                    is_new = await _is_new_zone_execution(db, execution)
+                except StoreError:
+                    # Preserve earlier evidence even if it disappears on retry.
+                    # Reraise before the caller can advance the history cursor.
+                    await db.commit()
+                    raise
+                if is_new:
+                    await db.execute(
+                        "INSERT INTO zone_executions(execution_id,order_id,payload_json) VALUES (?,?,?)",
+                        (
+                            execution.execution_id,
+                            execution.order_id,
+                            execution.model_dump_json(),
+                        ),
+                    )
             await db.commit()
 
     async def zone_bound_orders(self, group_id: UUID) -> tuple[ZoneOrder, ...]:
