@@ -1,7 +1,17 @@
 let selectedBalanceDate;
 let lastBalanceFeed;
+let updateBalanceStatus;
 let balanceRefreshPending = false;
 let balanceChartObserver;
+
+function balanceIsStale(captured) {
+  const age = Date.now() - captured;
+  return !Number.isFinite(captured) || age > 30 * 60 * 1000 || age < -5 * 60 * 1000;
+}
+
+function setBalanceText(node, text) {
+  if (node.textContent !== text) node.textContent = text;
+}
 
 function renderDailyBalance(feed, refreshFailed = false) {
   balanceChartObserver?.disconnect();
@@ -50,13 +60,16 @@ function renderDailyBalance(feed, refreshFailed = false) {
   ).className = "balance-note";
   const history = feed?.history;
   const captured = Date.parse(history?.as_of);
-  const age = Date.now() - captured;
-  const stale =
-    !Number.isFinite(captured) || age > 30 * 60 * 1000 || age < -5 * 60 * 1000;
   const status = add("p", "");
   status.className = "balance-note";
   status.setAttribute("role", "status");
-  status.textContent = `${refreshFailed || feed?.refresh_failed ? "Refresh failed; last verified data retained. " : ""}${stale ? "STALE or unavailable balance evidence. " : ""}${Number.isFinite(captured) ? `Updated ${new Date(captured).toISOString().replace("T", " ")}. ` : ""}Published every 15 minutes.`;
+  function updateWalletStatus(failed) {
+    setBalanceText(
+      status,
+      `${failed || feed?.refresh_failed ? "Refresh failed; last verified data retained. " : ""}${balanceIsStale(captured) ? "STALE or unavailable balance evidence. " : ""}${Number.isFinite(captured) ? `Updated ${new Date(captured).toISOString().replace("T", " ")}. ` : ""}Published every 15 minutes.`,
+    );
+  }
+  updateWalletStatus(refreshFailed);
   if (!history || !Array.isArray(history.days) || !history.days.length) {
     add("p", "Daily balance unavailable. No historical values inferred.");
     const point = feed?.benchmark?.history?.days?.at(-1);
@@ -65,7 +78,7 @@ function renderDailyBalance(feed, refreshFailed = false) {
         "p",
         `BTC hold ${number(point.value)} USDT · ${point.date} · ${feed.benchmark.history.as_of}${feed.benchmark.refresh_failed ? " · retained after refresh failure" : ""}`,
       ).className = "balance-btc-value";
-    return;
+    return updateWalletStatus;
   }
   const days = history.days;
   const benchmark = feed?.benchmark?.history;
@@ -73,21 +86,28 @@ function renderDailyBalance(feed, refreshFailed = false) {
     (benchmark?.days ?? []).map((day) => [day.date, day]),
   );
   const btcAsOf = Date.parse(benchmark?.as_of);
-  const btcStale =
-    !Number.isFinite(btcAsOf) ||
-    Date.now() - btcAsOf > 30 * 60 * 1000 ||
-    btcAsOf > Date.now() + 5 * 60 * 1000;
   const legend = add("p", "");
   legend.className = "balance-legend";
   add("span", "▮ Wallet balance · ", legend);
   add("span", "━ BTC buy & hold (marked value)", legend).className =
     "balance-btc-value";
-  add(
-    "p",
-    benchmark
-      ? `BTC hold from 2026-10-04 · ${feed.benchmark.refresh_failed ? "Refresh failed; previous benchmark retained. " : ""}${btcStale ? "STALE. " : ""}Updated ${new Date(btcAsOf).toISOString().slice(0, 16).replace("T", " ")} UTC.`
-      : "BTC benchmark unavailable: verified starting capital and complete spot prices are required.",
-  ).className = "balance-note";
+  const btcStatus = add("p", "");
+  btcStatus.className = "balance-note";
+  let btcDayStatus;
+  function updateBenchmarkStatus() {
+    const stale = balanceIsStale(btcAsOf);
+    setBalanceText(
+      btcStatus,
+      benchmark
+        ? `BTC hold from 2026-10-04 · ${feed.benchmark.refresh_failed ? "Refresh failed; previous benchmark retained. " : ""}${stale ? "STALE. " : ""}Updated ${new Date(btcAsOf).toISOString().slice(0, 16).replace("T", " ")} UTC.`
+        : "BTC benchmark unavailable: verified starting capital and complete spot prices are required.",
+    );
+    if (btcDayStatus)
+      setBalanceText(
+        btcDayStatus,
+        stale || feed.benchmark.refresh_failed ? " · stale / retained" : "",
+      );
+  }
   const method = add("details", "");
   method.className = "benchmark-method";
   method.open = !!priorBenchmarkMethod;
@@ -238,13 +258,16 @@ function renderDailyBalance(feed, refreshFailed = false) {
           ? "balance-positive"
           : "balance-negative";
     const btcDay = btcDays.get(date);
-    add(
+    const btcLine = add(
       "p",
       btcDay
-        ? `BTC hold ${number(btcDay.value)} USDT · ${btcDay.complete ? "Daily close" : "Provisional last price"} ${number(btcDay.price)} USDT/BTC · Return since purchase ${signed((Number(btcDay.price) / Number(benchmark.entry_price) - 1) * 100)}%${btcStale || feed.benchmark.refresh_failed ? " · stale / retained" : ""}`
+        ? `BTC hold ${number(btcDay.value)} USDT · ${btcDay.complete ? "Daily close" : "Provisional last price"} ${number(btcDay.price)} USDT/BTC · Return since purchase ${signed((Number(btcDay.price) / Number(benchmark.entry_price) - 1) * 100)}%`
         : "BTC hold unavailable for this day.",
       summary,
-    ).className = "balance-btc-value";
+    );
+    btcLine.className = "balance-btc-value";
+    btcDayStatus = btcDay ? add("span", "", btcLine) : null;
+    updateBenchmarkStatus();
     if (btcDay && day.balance != null)
       add(
         "p",
@@ -391,6 +414,28 @@ function renderDailyBalance(feed, refreshFailed = false) {
   if (focusedDate)
     buttons.find((button) => button.dataset.date === focusedDate)?.focus();
   if (focusedSelect) select.focus();
+  return (failed) => {
+    updateWalletStatus(failed);
+    updateBenchmarkStatus();
+  };
+}
+
+function displayDailyBalance(feed, failed = false) {
+  // Corrections can keep the same timestamp. Compare the entire JSON payload
+  // without keeping a second serialized copy between polls.
+  if (
+    updateBalanceStatus &&
+    (feed === lastBalanceFeed ||
+      JSON.stringify(feed) === JSON.stringify(lastBalanceFeed))
+  ) {
+    updateBalanceStatus(failed);
+    return;
+  }
+  // Rendering can fail after replacing part of the panel. Force a full
+  // restoration of the previous feed in that case.
+  updateBalanceStatus = undefined;
+  updateBalanceStatus = renderDailyBalance(feed, failed);
+  lastBalanceFeed = feed;
 }
 
 async function refreshDailyBalance() {
@@ -405,10 +450,9 @@ async function refreshDailyBalance() {
     const feed = await response.json();
     if (![1, 2].includes(feed.schema_version))
       throw new Error("unsupported balance feed");
-    renderDailyBalance(feed);
-    lastBalanceFeed = feed;
+    displayDailyBalance(feed);
   } catch (error) {
-    renderDailyBalance(lastBalanceFeed, true);
+    displayDailyBalance(lastBalanceFeed, true);
   } finally {
     balanceRefreshPending = false;
   }
