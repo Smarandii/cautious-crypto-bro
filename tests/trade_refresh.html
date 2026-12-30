@@ -1,0 +1,104 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Offline trade refresh regression</title>
+<link rel="stylesheet" href="../docs/style.css">
+<output>Running…</output>
+<section id="trade-history" style="max-width:22rem"></section>
+<script>
+  // Open locally. Keep the unrelated historical snapshot loader offline.
+  const append = document.head.appendChild;
+  document.head.appendChild = node => node;
+  const asOf = "2026-12-30T12:00:00Z";
+  let now = Date.parse(asOf);
+  Date.now = () => now;
+  const row = {
+    symbol: "SUSDT", side: "LONG", quantity: 1, net_pnl_usdt: 0,
+    net_r: 0, risk_per_trade_pct: 1, closed_at: asOf,
+  };
+  const feed = {schema_version: 1, trade_history: {
+    available: true, as_of: asOf, limit: 100, total_completed: 1, omitted_count: 0, rows: [row],
+  }};
+  let response = null;
+  let requests = 0;
+  let pending;
+  window.fetch = async () => {
+    requests++;
+    if (pending) await pending;
+    if (!response) throw Error("offline");
+    return {ok: true, json: async () => structuredClone(response)};
+  };
+</script>
+<script src="../docs/script.js"></script>
+<script>
+  document.head.appendChild = append;
+  const find = selector => document.querySelector(selector);
+  const check = (condition, label) => { if (!condition) throw Error(label); };
+  const select = date => window.dispatchEvent(
+    new CustomEvent("ccb-balance-day-selected", {detail: {date}}),
+  );
+  const message = () => find("[role=status]").textContent;
+  window.addEventListener("load", async () => {
+    check(message().includes("no current evidence") && !find("tbody"), "offline startup");
+    response = feed;
+    await refreshTradeFeed();
+    const details = find("details");
+    details.open = true;
+    const scroll = find(".trade-table-scroll");
+    scroll.focus();
+    scroll.scrollLeft = 32;
+    now += 30 * 60000;
+    response = {trade_history: feed.trade_history, schema_version: 1};
+    await refreshTradeFeed();
+    check(document.activeElement === scroll && scroll.scrollLeft === 32, "focus and scroll");
+    check(details.isConnected && details.open && !message().includes("STALE"), "fresh boundary");
+    details.open = false;
+    now++;
+    await refreshTradeFeed();
+    check(!details.open && details.isConnected && message().includes("STALE"), "age in place");
+    now = Date.parse(asOf) - 6 * 60000;
+    await refreshTradeFeed();
+    check(message().includes("STALE"), "future evidence");
+    now = Date.parse(asOf);
+    response = null;
+    await refreshTradeFeed();
+    select("2026-12-30");
+    check(message().includes("Refresh failed") && find("tbody"), "warning on selected day");
+    response = {schema_version: 99};
+    await refreshTradeFeed();
+    check(message().includes("Refresh failed") && find("tbody"), "unsupported schema");
+    response = feed;
+    let release;
+    pending = new Promise(resolve => { release = resolve; });
+    const before = requests;
+    const poll = refreshTradeFeed();
+    select("2026-12-29");
+    await refreshTradeFeed();
+    check(requests === before + 1 && message().includes("failed"), "one pending read");
+    release();
+    await poll;
+    pending = null;
+    check(!find("tbody") && !message().includes("failed"), "recover on latest day");
+    select("2026-12-30");
+    row.net_pnl_usdt = -0;
+    await refreshTradeFeed();
+    check(find("tbody td:nth-child(5)").textContent === "-0", "signed zero correction");
+    row.symbol = "TUSDT";
+    await refreshTradeFeed();
+    check(find("tbody").textContent.includes("TUSDT"), "correction with same timestamp");
+    response = structuredClone(feed);
+    response.trade_history.rows.push(null);
+    await refreshTradeFeed();
+    check(message().includes("failed") && find("tbody").textContent.includes("TUSDT"), "restore after render error");
+    response = feed;
+    await refreshTradeFeed();
+    check(!message().includes("failed") && find("tbody"), "recover after render error");
+    select("2026-12-30");
+    const sameDay = find("details");
+    sameDay.open = false;
+    select("2026-12-30");
+    await refreshTradeFeed();
+    check(sameDay.isConnected && !sameDay.open, "same-day selection and poll");
+    find("output").textContent = "PASS";
+  });
+  window.addEventListener("unhandledrejection", e => find("output").textContent = "FAIL " + e.reason);
+</script>
