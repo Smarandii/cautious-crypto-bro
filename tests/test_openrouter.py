@@ -239,6 +239,37 @@ def test_intent_extractor_accepts_generic_provider() -> None:
     asyncio.run(run())
 
 
+def test_extraction_reuses_schema_without_sharing_provider_mutations() -> None:
+    import asyncio
+    import json
+    from unittest.mock import patch
+
+    from cautious_crypto_bro.llm_provider import LLMResponse
+    from cautious_crypto_bro.signals.extraction import _intent_schema_json
+
+    expected = json.dumps(IntentExtraction.model_json_schema())
+
+    class MutatingProvider:
+        async def complete(self, request):
+            assert json.dumps(request.response_schema) == expected
+            request.response_schema["properties"]["reason"].clear()
+            return LLMResponse(content='{"actionable":false,"reason":"commentary"}')
+
+    async def run() -> None:
+        post = IncomingPost(source=source())
+        extractor = IntentExtractor(provider=MutatingProvider(), cache_identity="test")
+        first = await extractor.extract(post)
+        second = await extractor.extract(post)
+        assert first.evaluation_fingerprint == second.evaluation_fingerprint
+
+    _intent_schema_json.cache_clear()
+    with patch.object(
+        IntentExtraction, "model_json_schema", wraps=IntentExtraction.model_json_schema
+    ) as build_schema:
+        asyncio.run(run())
+        build_schema.assert_called_once_with()
+
+
 def test_provider_error_inside_http_success_is_rejected() -> None:
     from cautious_crypto_bro.openrouter import (
         _completion_content,
