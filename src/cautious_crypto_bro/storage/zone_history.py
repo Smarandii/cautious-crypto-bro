@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import sqlite3
 from collections.abc import Sequence
 from datetime import datetime
 
@@ -47,6 +49,21 @@ def _window(
     return start, min(start + HISTORY_WINDOW_MS, recent - 1)
 
 
+def _allocation_clock(
+    _cursor: sqlite3.Cursor, row: tuple[str, str]
+) -> tuple[str, int | None]:
+    symbol, payload = row
+    try:
+        created = datetime.fromisoformat(
+            json.loads(payload)["created_at"].replace("Z", "+00:00")
+        )
+        if created.tzinfo is None:
+            return symbol, None
+        return symbol, int(created.timestamp() * 1000)
+    except (KeyError, TypeError, ValueError, OverflowError, AttributeError, OSError):
+        return symbol, None
+
+
 async def _allocation_bounds(
     db: aiosqlite.Connection, symbols: Sequence[str], now_ms: int
 ) -> dict[str, int | None]:
@@ -57,30 +74,24 @@ async def _allocation_bounds(
         "WHERE g.symbol IN (SELECT value FROM json_each(?))",
         (json.dumps(symbols),),
     )
+    # Decode on the SQLite worker as each row arrives. Only this cursor
+    # returns clocks, so fetchall need not retain every serialized plan.
+    # aiosqlite types the setter as a class, but SQLite accepts any callable.
+    cursor.row_factory = _allocation_clock  # pyright: ignore[reportAttributeAccessIssue]
+    try:
+        clocks = await cursor.fetchall()
+    except asyncio.CancelledError:
+        # Closing this dedicated connection waits for the worker. Stop the
+        # scan so it does not hold the writer lock decoding discarded plans.
+        await db.interrupt()
+        raise
     oldest: dict[str, int] = {}
     unknown = set()
-    for symbol, payload in await cursor.fetchall():
-        try:
-            created = datetime.fromisoformat(
-                json.loads(payload)["created_at"].replace("Z", "+00:00")
-            )
-            if created.tzinfo is None:
-                raise ValueError("Allocation creation time requires a timezone")
-            timestamp = int(created.timestamp() * 1000)
-            if timestamp <= 0 or timestamp > now_ms:
-                raise ValueError(
-                    "Allocation creation time is outside usable clock evidence"
-                )
-            oldest[symbol] = min(timestamp, oldest.get(symbol, timestamp))
-        except (
-            KeyError,
-            TypeError,
-            ValueError,
-            OverflowError,
-            AttributeError,
-            OSError,
-        ):
+    for symbol, timestamp in clocks:
+        if timestamp is None or timestamp <= 0 or timestamp > now_ms:
             unknown.add(symbol)
+        else:
+            oldest[symbol] = min(timestamp, oldest.get(symbol, timestamp))
     # A day of headroom preserves broker/application clock differences and
     # boundary fills; creation evidence narrows reads, never proves completion.
     return {
