@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from uuid import uuid4
@@ -24,7 +25,18 @@ from .isolated_intake import (
     insert_assignment,
 )
 from .position_action import CONTRACT_REVIEW_PREFIX, ROUTING_SKIP_PREFIX
-from .schema import LATEST_SCHEMA_VERSION
+from .schema import LATEST_SCHEMA_VERSION, SOURCE_CURSOR_SCHEMA_SQL
+
+# SQLite omits IF NOT EXISTS and the final semicolon in sqlite_master.
+_CURSOR_TABLE_SQL = (
+    SOURCE_CURSOR_SCHEMA_SQL.replace("IF NOT EXISTS ", "").strip().removesuffix(";")
+)
+
+SAVE_HISTORY_CURSOR = """
+INSERT INTO source_history_cursors(channel_id,message_id) VALUES (?,?)
+ON CONFLICT(channel_id) DO UPDATE SET
+    message_id=MAX(message_id,excluded.message_id),updated_at=CURRENT_TIMESTAMP
+"""
 
 
 class SourceRepositoryImpl(_Store):
@@ -41,13 +53,54 @@ class SourceRepositoryImpl(_Store):
         if message_id < 0:
             raise ValueError("Source history cursor must not be negative")
         async with sqlite_connection(self._database_path) as db:
-            await db.execute(
-                "INSERT INTO source_history_cursors(channel_id,message_id) VALUES (?,?) "
-                "ON CONFLICT(channel_id) DO UPDATE SET "
-                "message_id=MAX(message_id,excluded.message_id),updated_at=CURRENT_TIMESTAMP",
-                (channel_id, message_id),
-            )
+            await db.execute(SAVE_HISTORY_CURSOR, (channel_id, message_id))
             await db.commit()
+
+    async def checkpoint_completed_history(
+        self, channel_id: int, message_ids: tuple[int, ...]
+    ) -> bool:
+        """Advance once only if every post in this history page is already durable."""
+        if not message_ids:
+            return False
+        async with sqlite_connection(self._database_path) as db:
+            # Never delay a new post for this optional check. The normal
+            # per-post path keeps its own connection and busy timeout.
+            await db.execute("PRAGMA busy_timeout=0")
+            try:
+                await db.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_BUSY:
+                    return False
+                raise
+            # Custom constraints, indexes and triggers can reject an intermediate write.
+            objects = await db.execute_fetchall(
+                """
+                SELECT type, sql FROM sqlite_master
+                WHERE tbl_name COLLATE NOCASE = 'source_history_cursors'
+                   OR (tbl_name COLLATE NOCASE = 'source_messages' AND type IN ('view', 'trigger'))
+                """
+            )
+            if list(objects) != [("table", _CURSOR_TABLE_SQL)]:
+                return False
+            placeholders = ",".join("?" for _ in message_ids)
+            rows = await db.execute_fetchall(
+                f"""
+                SELECT message_id, status FROM source_messages
+                WHERE channel_id = ? AND message_id IN ({placeholders})
+                """,
+                (channel_id, *message_ids),
+            )
+            # Require exactly one completed row per ID, even on a damaged store.
+            remaining = set(message_ids)
+            for message_id, status in rows:
+                if status != "COMPLETED" or message_id not in remaining:
+                    return False
+                remaining.remove(message_id)
+            if remaining:
+                return False
+            await db.execute(SAVE_HISTORY_CURSOR, (channel_id, max(message_ids)))
+            await db.commit()
+            return True
 
     async def source_completed(self, channel_id: int, message_id: int) -> bool:
         return await self._source_status(channel_id, message_id) == "COMPLETED"

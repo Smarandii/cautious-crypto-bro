@@ -376,6 +376,8 @@ class TelegramSource:
         save_history_cursor: Callable[[int, int], Awaitable[None]] | None = None,
         source_completed: Callable[[int, int], Awaitable[bool]] | None = None,
         source_failed: Callable[[int, int], Awaitable[bool]] | None = None,
+        checkpoint_completed_history: Callable[[int, tuple[int, ...]], Awaitable[bool]]
+        | None = None,
     ) -> None:
         if startup_lookback_hours < 0:
             raise ValueError("startup_lookback_hours must not be negative")
@@ -383,8 +385,9 @@ class TelegramSource:
         if catchup_interval_seconds <= 0:
             raise ValueError("catchup_interval_seconds must be positive")
         callbacks = (load_history_cursor, save_history_cursor, source_completed)
-        if any(callback is not None for callback in callbacks) and any(
-            callback is None for callback in callbacks
+        if any(callback is None for callback in callbacks) and (
+            checkpoint_completed_history is not None
+            or any(callback is not None for callback in callbacks)
         ):
             raise ValueError("Durable source recovery requires all cursor callbacks")
 
@@ -407,6 +410,7 @@ class TelegramSource:
         self._defer_unavailable_messages = defer_unavailable_messages
         self._load_history_cursor = load_history_cursor
         self._save_history_cursor = save_history_cursor
+        self._checkpoint_completed_history = checkpoint_completed_history
         self._source_completed = source_completed
         self._source_failed = source_failed
         self._entities: list[Any] = []
@@ -576,11 +580,18 @@ class TelegramSource:
 
             try:
                 messages = await self._catchup_messages(entity, watermark)
+                if retry_results == {} and await self._checkpoint_completed_page(
+                    chat_id, messages
+                ):
+                    await self._refresh_read_warning(chat_id)
+                    continue
             except UnauthorizedError:
                 raise
             except Exception as exc:
                 self._read_errors[chat_id] = type(exc).__name__
-                logger.exception("Failed to fetch Telegram catch-up for %s", chat_id)
+                logger.exception(
+                    "Failed to fetch or checkpoint Telegram catch-up for %s", chat_id
+                )
                 continue
 
             if not messages:
@@ -603,6 +614,28 @@ class TelegramSource:
             )
             if replayed and retries_processed:
                 await self._refresh_read_warning(chat_id)
+
+    async def _checkpoint_completed_page(
+        self, chat_id: int, messages: Sequence[Message]
+    ) -> bool:
+        if self._checkpoint_completed_history is None or len(messages) < 2:
+            return False
+        # A visible album tail can resolve to a different canonical head.
+        # Live handlers can still be dispatching after marking a post complete.
+        if any(
+            type(message.id) is not int
+            or not 0 < message.id < 2**63
+            or message.chat_id != chat_id
+            or getattr(message, "grouped_id", None) is not None
+            or (chat_id, message.id) in self._post_locks
+            for message in messages
+        ):
+            return False
+        ids = tuple(message.id for message in messages)
+        if not await self._checkpoint_completed_history(chat_id, ids):
+            return False
+        self._watermarks[chat_id] = max(ids)
+        return True
 
     async def _replay_catchup_messages(
         self,

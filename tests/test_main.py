@@ -36,6 +36,7 @@ def _fake_application(monkeypatch, tmp_path, failed_reconciliation=None):
     store = SimpleNamespace(
         get_source_history_cursor=AsyncMock(return_value=None),
         save_source_history_cursor=AsyncMock(),
+        checkpoint_completed_history=AsyncMock(return_value=False),
         source_completed=AsyncMock(return_value=True),
         source_failed=AsyncMock(return_value=False),
         pending_recovery_notices=AsyncMock(return_value=((), ())),
