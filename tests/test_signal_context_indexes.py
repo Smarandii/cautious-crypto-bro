@@ -22,16 +22,29 @@ from cautious_crypto_bro.storage import LATEST_SCHEMA_SQL, IntentStore
 pytestmark = pytest.mark.integration
 
 
-def seed_history(db):
+def seed_history(db, executed_pct):
     # Older rows and newer, ineligible rows must both be skipped before LIMIT.
     db.executescript("""
         WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<20000)
         INSERT INTO intents(intent_id,channel_id,message_id,payload_json,status,created_at,updated_at)
         SELECT i,1,i,'{}',CASE WHEN i<=10000 THEN 'EXECUTED' ELSE 'FAILED' END,
             CASE WHEN i<=10000 THEN '2020' ELSE '2030' END,'2020' FROM seq;
-        INSERT INTO position_actions(action_id,channel_id,message_id,payload_json,status,created_at,updated_at)
-        SELECT intent_id,channel_id,message_id,payload_json,status,created_at,updated_at FROM intents;
     """)
+    db.execute(
+        """
+        INSERT INTO position_actions(action_id,channel_id,message_id,payload_json,status,
+                                     approval_mode,created_at,updated_at)
+        SELECT intent_id,channel_id,message_id,payload_json,
+            CASE WHEN message_id%100 < ? THEN 'EXECUTED' ELSE
+                CASE message_id%5 WHEN 0 THEN 'FAILED' WHEN 1 THEN 'SKIPPED'
+                    WHEN 2 THEN 'UNCERTAIN' WHEN 3 THEN 'PENDING' ELSE 'EXECUTING' END
+            END,
+            CASE message_id%2 WHEN 0 THEN 'MANUAL' ELSE 'AUTO' END,
+            CASE WHEN message_id%100 < ? THEN '2020' ELSE '2030' END, updated_at
+        FROM intents
+        """,
+        (executed_pct, executed_pct),
+    )
     now = datetime(2026, 1, 1, tzinfo=UTC)
     for i, status in enumerate(
         ["EXECUTED", "PENDING", "EXECUTING", "EXECUTED", "EXECUTED"], 1
@@ -95,9 +108,9 @@ def seed_history(db):
         )
 
 
-@pytest.mark.parametrize("version", [None, 16, 17])
+@pytest.mark.parametrize("version, executed_pct", [(None, 90), (16, 2), (17, 90)])
 def test_recent_context_skips_history_and_preserves_tied_limit(
-    tmp_path, monkeypatch, version
+    tmp_path, monkeypatch, version, executed_pct
 ):
     async def run():
         path = tmp_path / "state.db"
@@ -110,7 +123,7 @@ def test_recent_context_skips_history_and_preserves_tied_limit(
                 if version == 16:
                     db.execute("DROP TABLE entry_reviews")
                 db.execute(f"PRAGMA user_version={version}")
-            seed_history(db)
+            seed_history(db, executed_pct)
         if version is not None:
             await store.initialize()
 
@@ -140,6 +153,12 @@ def test_recent_context_skips_history_and_preserves_tied_limit(
             (198, "EXECUTED"),
             (196, "EXECUTED"),
         ]
+        # With statistics, SQLite may favor the approval/status index. Ties
+        # must still follow rowid across AUTO and MANUAL, within the budget.
+        with closing(connect(path)) as db, db:
+            db.execute("ANALYZE")
+        assert await store.get_recent_source_intents(1, limit=4) == recent
+        assert await store.get_recent_executed_closes(limit=3) == closes
 
     asyncio.run(run())
 
@@ -152,9 +171,9 @@ def test_context_setup_is_atomic_and_ordinary_reopen_needs_no_writer(tmp_path):
             db.executescript(LATEST_SCHEMA_SQL)
             db.execute("PRAGMA user_version=17")
             # Force the second CREATE to fail on a populated schema.
-            db.execute("CREATE TABLE ix_recent_executed_actions(id)")
+            db.execute("CREATE TABLE ix_executed_actions_status_created(id)")
             with pytest.raises(
-                sqlite3.OperationalError, match="ix_recent_executed_actions"
+                sqlite3.OperationalError, match="ix_executed_actions_status_created"
             ):
                 await store.initialize()
             assert (
@@ -163,12 +182,12 @@ def test_context_setup_is_atomic_and_ordinary_reopen_needs_no_writer(tmp_path):
                 ).fetchone()
                 is None
             )
-            db.execute("DROP TABLE ix_recent_executed_actions")
+            db.execute("DROP TABLE ix_executed_actions_status_created")
             await store.initialize()
-            db.execute("DROP INDEX ix_recent_executed_actions")
+            db.execute("DROP INDEX ix_executed_actions_status_created")
             await store.initialize()
             assert db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_recent_executed_actions'"
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_executed_actions_status_created'"
             ).fetchone() == (1,)
             db.execute("BEGIN IMMEDIATE")
             await store.initialize()
