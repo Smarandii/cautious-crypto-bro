@@ -64,15 +64,17 @@ async def executing_action(store, message_id):
     return action
 
 
-def test_clean_restart_avoids_payload_reads_and_writes(tmp_path, monkeypatch):
+def test_clean_restart_avoids_writes(tmp_path, monkeypatch):
     store = IntentStore(tmp_path / "state.db")
     asyncio.run(store.initialize())
     connect = sqlite3.connect
 
-    def authorize(operation, table, column, *_):
-        if operation in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE):
-            return sqlite3.SQLITE_DENY
-        if operation == sqlite3.SQLITE_READ and column == "payload_json":
+    def authorize(operation, *_):
+        if operation in (
+            sqlite3.SQLITE_INSERT,
+            sqlite3.SQLITE_UPDATE,
+            sqlite3.SQLITE_DELETE,
+        ):
             return sqlite3.SQLITE_DENY
         return sqlite3.SQLITE_OK
 
@@ -83,6 +85,25 @@ def test_clean_restart_avoids_payload_reads_and_writes(tmp_path, monkeypatch):
 
     monkeypatch.setattr(sqlite3, "connect", monitored_connect)
     assert asyncio.run(store.quarantine_interrupted_executions()) == ((), ())
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "DROP TABLE manual_deliveries",
+        "DROP TABLE interrupted_execution_notices",
+        "ALTER TABLE intents RENAME COLUMN intent_id TO missing_id",
+        "ALTER TABLE position_actions RENAME COLUMN payload_json TO missing_payload",
+    ],
+)
+def test_empty_quarantine_rejects_broken_recovery_schema(tmp_path, damage):
+    database = tmp_path / "state.db"
+    store = IntentStore(database)
+    asyncio.run(store.initialize())
+    with closing(sqlite3.connect(database)) as db:
+        db.execute(damage)
+    with pytest.raises(sqlite3.OperationalError, match="no such (table|column)"):
+        asyncio.run(store.quarantine_interrupted_executions())
 
 
 @pytest.mark.parametrize("kind", ["OPEN", "ACTION"])

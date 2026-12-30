@@ -43,6 +43,18 @@ class RecoveryRepositoryImpl(SharedRepositoryMixin, _Store):
                     (IntentStatus.EXECUTING.value, IntentStatus.EXECUTING.value),
                 )
                 if await cursor.fetchone() is None:
+                    # The skipped recovery statements used to catch missing
+                    # tables or columns at startup. Resolve them without reading rows.
+                    await db.execute(
+                        """
+                        SELECT i.intent_id, i.approval_mode, i.error, i.updated_at,
+                               a.action_id, a.approval_mode, a.error, a.updated_at,
+                               a.payload_json, d.record_id, d.kind, n.record_id, n.kind
+                        FROM intents i, position_actions a, manual_deliveries d,
+                             interrupted_execution_notices n
+                        LIMIT 0
+                        """
+                    )
                     await db.commit()
                     return (), ()
 
