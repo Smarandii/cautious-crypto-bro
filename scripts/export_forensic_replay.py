@@ -154,25 +154,44 @@ def _entry_attempt(
     return _EntryAttempt(row, plan, entry_ids, primary_ids, owned_ids, evidence)
 
 
+def _orders_by_id(orders: list[dict]) -> dict[str, list[dict]]:
+    # Keep every observation so conflicting records still prevent settlement.
+    by_id = defaultdict(list)
+    for order in orders:
+        by_id[str(order.get("orderId") or "")].append(order)
+    return by_id
+
+
 def _entry_orders_settled(
     attempt: _EntryAttempt,
-    history: list[dict],
-    current: list[dict],
+    history_by_id: dict[str, list[dict]],
+    current_by_id: dict[str, list[dict]],
     fills: dict[str, list[dict]],
 ) -> bool:
     assert attempt.evidence is not None
+    expected = attempt.evidence["entry_orders"]
+    ids = [item["order_id"] for item in expected]
     return entry_orders_settled(
-        attempt.evidence["entry_orders"],
+        expected,
         attempt.plan["symbol"],
         "Buy" if attempt.plan["side"] == "LONG" else "Sell",
-        history,
-        current,
+        [row for key in ids for row in history_by_id.get(key, ())],
+        [row for key in ids for row in current_by_id.get(key, ())],
         fills,
     )
 
 
+def _child_positions(history: list[dict]) -> dict[str, list[int]]:
+    by_parent = defaultdict(list)
+    for index, row in enumerate(history):
+        parent = row.get("parentOrderLinkId")
+        if parent is not None and parent != "":
+            by_parent[parent].append(index)
+    return by_parent
+
+
 def _attached_closing_orders(
-    attempt: _EntryAttempt, history: list[dict]
+    attempt: _EntryAttempt, history: list[dict], child_positions: dict[str, list[int]]
 ) -> dict[str, str]:
     if attempt.evidence is None:
         return {}
@@ -183,10 +202,12 @@ def _attached_closing_orders(
         else {"PartialTakeProfit", "PartialStopLoss"}
     )
     closers = {}
-    for row in history:
-        parent = parents.get(row.get("parentOrderLinkId"))
-        if parent is None:
-            continue
+    # Children of different parents can interleave. Preserve exchange order
+    # for both the first occurrence of an ID and its last qualifying parent.
+    positions = sorted(i for link in parents for i in child_positions.get(link, ()))
+    for index in positions:
+        row = history[index]
+        parent = parents[row["parentOrderLinkId"]]
         try:
             child = account_order_from_item(row)
         except (ValueError, TypeError, ArithmeticError, TradeExecutionError):
@@ -685,6 +706,9 @@ def export_bundle(
             fills=executions_by_order,
             as_of_ms=end_ms,
         )
+    history_by_id = _orders_by_id(entry_order_history)
+    current_by_id = _orders_by_id(current_entry_orders)
+    child_positions = None
     symbols = set()
     first_fill_times = []
     for attempt in plans:
@@ -707,9 +731,11 @@ def export_bundle(
         ]
         if not entry_fills:
             continue
+        if child_positions is None:
+            child_positions = _child_positions(order_history)
         # Every execution of this plan's own orders (entries, installed exits
         # and coordinator closes) so Closed-PnL can be attributed by identity.
-        attached = _attached_closing_orders(attempt, order_history)
+        attached = _attached_closing_orders(attempt, order_history, child_positions)
         owned_ids = tuple(dict.fromkeys((*attempt.owned_ids, *attached)))
         plan_executions = [
             execution
@@ -775,8 +801,8 @@ def export_bundle(
                 ],
                 "entry_orders_settled": _entry_orders_settled(
                     attempt,
-                    entry_order_history,
-                    current_entry_orders,
+                    history_by_id,
+                    current_by_id,
                     executions_by_order,
                 ),
             }
@@ -785,6 +811,8 @@ def export_bundle(
     if not lineage:
         raise ValueError("No filled primary-entry orders found in Bybit history")
 
+    # Release temporary indexes before serializing the entire lineage.
+    del history_by_id, current_by_id, child_positions
     actions = [
         {
             "status": row["status"],
