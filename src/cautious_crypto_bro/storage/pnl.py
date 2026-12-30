@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Sequence
 from datetime import datetime
 from decimal import Decimal
 
-from ..domain import AccountPnlSummary, AccountPnlSyncState, ClosedPnlRecord
+from ..domain import AccountPnlSummary, AccountPnlSyncState, ClosedPnlRecord, StoreError
 from ._connection import _Store, sqlite_connection
 
 
@@ -165,22 +166,28 @@ class PnlRepositoryImpl(_Store):
         if sync_state is None:
             return None
 
-        rows = await self._fetch(
-            """
-            SELECT closed_pnl
-            FROM account_closed_pnl
-            """,
-            many=True,
-        )
-
-        values = [Decimal(row[0]) for row in rows]
-        realized = sum(values, Decimal("0"))
+        realized = Decimal("0")
+        record_count = positive_count = negative_count = 0
+        try:
+            async with (
+                sqlite_connection(self._database_path) as db,
+                db.execute("SELECT closed_pnl FROM account_closed_pnl") as cursor,
+            ):
+                while rows := await cursor.fetchmany(2048):
+                    values = [Decimal(row[0]) for row in rows]
+                    # Preserve Decimal rounding order across batch boundaries.
+                    realized = sum(values, realized)
+                    record_count += len(values)
+                    positive_count += sum(value > 0 for value in values)
+                    negative_count += sum(value < 0 for value in values)
+        except sqlite3.Error as exc:
+            raise StoreError(f"SQLite operation failed: {exc}") from exc
 
         return AccountPnlSummary(
             realized_pnl=realized,
-            record_count=len(values),
-            positive_count=sum(value > 0 for value in values),
-            negative_count=sum(value < 0 for value in values),
+            record_count=record_count,
+            positive_count=positive_count,
+            negative_count=negative_count,
             history_start_at=sync_state.history_start_at,
             last_synced_at=sync_state.last_synced_at,
         )
