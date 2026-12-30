@@ -64,27 +64,30 @@ async def executing_action(store, message_id):
     return action
 
 
-def test_clean_restart_avoids_writes(tmp_path, monkeypatch):
-    store = IntentStore(tmp_path / "state.db")
-    asyncio.run(store.initialize())
-    connect = sqlite3.connect
+def test_trigger_records_interruption_once_and_clean_restart_writes_nothing(tmp_path):
+    async def run():
+        database = tmp_path / "state.db"
+        store = IntentStore(database)
+        await store.initialize()
+        action = await executing_action(store, 2)
+        with closing(sqlite3.connect(database)) as db:
+            db.executescript(
+                """
+                CREATE TABLE audit(status TEXT);
+                CREATE TRIGGER record_change AFTER UPDATE ON position_actions
+                BEGIN INSERT INTO audit VALUES (NEW.status); END;
+                """
+            )
+            assert await store.quarantine_interrupted_executions() == (
+                (),
+                (action.action_id,),
+            )
+            assert db.execute("SELECT status FROM audit").fetchall() == [("UNCERTAIN",)]
+            version = db.execute("PRAGMA data_version").fetchone()
+            assert await store.quarantine_interrupted_executions() == ((), ())
+            assert db.execute("PRAGMA data_version").fetchone() == version
 
-    def authorize(operation, *_):
-        if operation in (
-            sqlite3.SQLITE_INSERT,
-            sqlite3.SQLITE_UPDATE,
-            sqlite3.SQLITE_DELETE,
-        ):
-            return sqlite3.SQLITE_DENY
-        return sqlite3.SQLITE_OK
-
-    def monitored_connect(*args, **kwargs):
-        db = connect(*args, **kwargs)
-        db.set_authorizer(authorize)
-        return db
-
-    monkeypatch.setattr(sqlite3, "connect", monitored_connect)
-    assert asyncio.run(store.quarantine_interrupted_executions()) == ((), ())
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize(
@@ -94,6 +97,14 @@ def test_clean_restart_avoids_writes(tmp_path, monkeypatch):
         "DROP TABLE interrupted_execution_notices",
         "ALTER TABLE intents RENAME COLUMN intent_id TO missing_id",
         "ALTER TABLE position_actions RENAME COLUMN payload_json TO missing_payload",
+        "ALTER TABLE manual_deliveries RENAME TO saved; "
+        "CREATE VIEW manual_deliveries AS SELECT * FROM saved",
+        "ALTER TABLE interrupted_execution_notices RENAME TO saved; "
+        "CREATE VIEW interrupted_execution_notices AS SELECT * FROM saved",
+        "ALTER TABLE intents RENAME COLUMN error TO old_error; "
+        "ALTER TABLE intents ADD COLUMN error TEXT GENERATED ALWAYS AS (old_error)",
+        "ALTER TABLE position_actions RENAME COLUMN error TO old_error; "
+        "ALTER TABLE position_actions ADD COLUMN error TEXT GENERATED ALWAYS AS (old_error)",
     ],
 )
 def test_empty_quarantine_rejects_broken_recovery_schema(tmp_path, damage):
@@ -101,8 +112,32 @@ def test_empty_quarantine_rejects_broken_recovery_schema(tmp_path, damage):
     store = IntentStore(database)
     asyncio.run(store.initialize())
     with closing(sqlite3.connect(database)) as db:
-        db.execute(damage)
-    with pytest.raises(sqlite3.OperationalError, match="no such (table|column)"):
+        db.executescript(damage)
+    with pytest.raises(
+        sqlite3.OperationalError, match="no such|cannot modify|generated"
+    ):
+        asyncio.run(store.quarantine_interrupted_executions())
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        "INSERT ON manual_deliveries",
+        "INSERT ON interrupted_execution_notices",
+        "UPDATE ON intents",
+        "UPDATE ON position_actions",
+    ],
+)
+def test_empty_quarantine_surfaces_stale_recovery_trigger(tmp_path, event):
+    database = tmp_path / "state.db"
+    store = IntentStore(database)
+    asyncio.run(store.initialize())
+    with closing(sqlite3.connect(database)) as db:
+        db.execute(
+            f"CREATE TRIGGER broken AFTER {event} "
+            "BEGIN INSERT INTO missing_audit_table VALUES (1); END"
+        )
+    with pytest.raises(sqlite3.OperationalError, match="missing_audit_table"):
         asyncio.run(store.quarantine_interrupted_executions())
 
 

@@ -42,27 +42,15 @@ class RecoveryRepositoryImpl(SharedRepositoryMixin, _Store):
                     """,
                     (IntentStatus.EXECUTING.value, IntentStatus.EXECUTING.value),
                 )
-                if await cursor.fetchone() is None:
-                    # The skipped recovery statements used to catch missing
-                    # tables or columns at startup. Resolve them without reading rows.
-                    await db.execute(
-                        """
-                        SELECT i.intent_id, i.approval_mode, i.error, i.updated_at,
-                               a.action_id, a.approval_mode, a.error, a.updated_at,
-                               a.payload_json, d.record_id, d.kind, n.record_id, n.kind
-                        FROM intents i, position_actions a, manual_deliveries d,
-                             interrupted_execution_notices n
-                        LIMIT 0
-                        """
-                    )
-                    await db.commit()
-                    return (), ()
+                # Bind the result so SQLite can skip table scans on a clean restart
+                # while still preparing the recovery writes and their triggers.
+                has_executions = await cursor.fetchone() is not None
 
                 # Action symbols must be captured before status transitions,
                 # in the same transaction as the strategy quarantine.
                 cursor = await db.execute(
-                    "SELECT payload_json FROM position_actions WHERE status = ?",
-                    (IntentStatus.EXECUTING.value,),
+                    "SELECT payload_json FROM position_actions WHERE ? AND status = ?",
+                    (has_executions, IntentStatus.EXECUTING.value),
                 )
                 action_symbols = {
                     action.symbol
@@ -76,12 +64,14 @@ class RecoveryRepositoryImpl(SharedRepositoryMixin, _Store):
                     db,
                     table="intents",
                     id_column="intent_id",
+                    has_executions=has_executions,
                     error=error,
                 )
                 action_ids = await self._quarantine_executing_records(
                     db,
                     table="position_actions",
                     id_column="action_id",
+                    has_executions=has_executions,
                     error=error,
                 )
 

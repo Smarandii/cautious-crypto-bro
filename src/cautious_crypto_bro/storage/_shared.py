@@ -119,6 +119,7 @@ class SharedRepositoryMixin(_Store):
         *,
         table: str,
         id_column: str,
+        has_executions: bool,
         error: str,
     ) -> tuple[UUID, ...]:
         await db.execute(
@@ -128,19 +129,20 @@ class SharedRepositoryMixin(_Store):
             ("OPEN" if table == "intents" else "ACTION",),
         )
         cursor = await db.execute(
-            f"SELECT {id_column} FROM {table} WHERE status = ?",
-            (IntentStatus.EXECUTING.value,),
+            f"SELECT {id_column} FROM {table} WHERE ? AND status = ?",
+            (has_executions, IntentStatus.EXECUTING.value),
         )
         record_ids = tuple(UUID(row[0]) for row in await cursor.fetchall())
         await db.execute(
             f"""
             UPDATE {table}
             SET status = ?, error = ?, updated_at = CURRENT_TIMESTAMP
-            WHERE status = ?
+            WHERE ? AND status = ?
             """,
             (
                 IntentStatus.UNCERTAIN.value,
                 error,
+                has_executions,
                 IntentStatus.EXECUTING.value,
             ),
         )
