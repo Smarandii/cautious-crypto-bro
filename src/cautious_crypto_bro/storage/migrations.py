@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import aiosqlite
+
 from ..domain import StoreError
 from ._connection import sqlite_connection
 from .schema import (
@@ -18,6 +20,8 @@ from .schema import (
     SOURCE_CURSOR_SCHEMA_SQL,
     SOURCE_DECISION_SCHEMA_SQL,
     SOURCE_RECOVERY_INDEX,
+    UNDELIVERED_INDEX,
+    UNDELIVERED_INDEX_SQL,
     ZONE_HISTORY_SCHEMA_SQL,
     ZONE_LEDGER_SCHEMA_SQL,
 )
@@ -66,7 +70,31 @@ ALTER TABLE zone_orders_v14 RENAME TO zone_orders;
 
 
 ISOLATED_DEMO_SCHEMA_VERSION = 18
-PRIMARY_INDEX_SQL = RECOVERY_INDEX_SQL + SIGNAL_CONTEXT_INDEX_SQL
+
+
+async def _missing_primary_indexes(db: aiosqlite.Connection, version: int) -> str:
+    # A custom delivery view can accept writes through INSTEAD OF triggers,
+    # but SQLite cannot index it. Keep the other indexes independent.
+    cursor = await db.execute(
+        "SELECT lower(name) FROM sqlite_master WHERE type='index' "
+        "OR (type='view' AND name='manual_deliveries' COLLATE NOCASE)"
+    )
+    existing = {name for (name,) in await cursor.fetchall()}
+    sql = ""
+    if not {SOURCE_RECOVERY_INDEX, PENDING_REVIEW_INDEX} <= existing:
+        sql += RECOVERY_INDEX_SQL
+    if not {RECENT_INTENTS_INDEX, EXECUTED_ACTIONS_INDEX} <= existing:
+        sql += SIGNAL_CONTEXT_INDEX_SQL
+    if "manual_deliveries" in existing or UNDELIVERED_INDEX in existing:
+        return sql
+
+    # Earlier versions create the table in this migration. On existing stores
+    # leave missing-column errors to the same delivery operations as before.
+    if version >= 8:
+        cursor = await db.execute("PRAGMA table_info(manual_deliveries)")
+        if not any(row[1].lower() == "delivered_at" for row in await cursor.fetchall()):
+            return sql
+    return UNDELIVERED_INDEX_SQL + sql
 
 
 async def initialize_isolated_demo_database(database_path: Path, uid: int) -> None:
@@ -113,23 +141,13 @@ async def initialize_database(database_path: Path) -> None:
         cursor = await db.execute("PRAGMA user_version")
         row = await cursor.fetchone()
         version = int(row[0]) if row is not None else 0
+        index_sql = await _missing_primary_indexes(db, version)
 
         if version == LATEST_SCHEMA_VERSION:
             # Reopen without a writer lock. If setup is needed, acquire it
             # before the first CREATE so a competing writer can finish first.
-            cursor = await db.execute(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN (?, ?, ?, ?)",
-                (
-                    SOURCE_RECOVERY_INDEX,
-                    PENDING_REVIEW_INDEX,
-                    RECENT_INTENTS_INDEX,
-                    EXECUTED_ACTIONS_INDEX,
-                ),
-            )
-            if await cursor.fetchone() != (4,):
-                await db.executescript(
-                    "BEGIN IMMEDIATE;\n" + PRIMARY_INDEX_SQL + "COMMIT;"
-                )
+            if index_sql:
+                await db.executescript("BEGIN IMMEDIATE;\n" + index_sql + "COMMIT;")
             return
 
         if version in {4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}:
@@ -156,7 +174,7 @@ async def initialize_database(database_path: Path) -> None:
                 await db.executescript(
                     "BEGIN IMMEDIATE;\n"
                     + migration_sql
-                    + PRIMARY_INDEX_SQL
+                    + index_sql
                     + f"\nPRAGMA user_version = {LATEST_SCHEMA_VERSION};\n"
                 )
                 cursor = await db.execute("PRAGMA foreign_key_check")
@@ -194,7 +212,7 @@ async def initialize_database(database_path: Path) -> None:
             await db.executescript(
                 "BEGIN IMMEDIATE;\n"
                 + LATEST_SCHEMA_SQL
-                + PRIMARY_INDEX_SQL
+                + index_sql
                 + f"\nPRAGMA user_version = {LATEST_SCHEMA_VERSION};\n"
                 + "COMMIT;"
             )

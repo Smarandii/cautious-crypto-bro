@@ -143,6 +143,12 @@ LATEST_SCHEMA_SQL += ENTRY_REVIEW_SCHEMA_SQL
 
 # These secondary indexes are optional for correctness. Keep schema 17
 # readable by older binaries and leave isolated worker/intake schemas alone.
+UNDELIVERED_INDEX = "ix_undelivered_notices"
+# Equal keys preserve rowid order for manual deliveries with tied creation times.
+UNDELIVERED_INDEX_SQL = f"""
+CREATE INDEX IF NOT EXISTS {UNDELIVERED_INDEX}
+ON manual_deliveries(delivered_at) WHERE delivered_at IS NULL;
+"""
 SOURCE_RECOVERY_INDEX = "ix_source_recovery"
 PENDING_REVIEW_INDEX = "ix_pending_entry_reviews"
 RECOVERY_INDEX_SQL = f"""

@@ -166,6 +166,7 @@ def test_recent_context_skips_history_and_preserves_tied_limit(
 @pytest.mark.parametrize("version", [16, 17])
 def test_recovery_and_context_indexes_install_atomically(tmp_path, version):
     expected = {
+        "ix_undelivered_notices",
         "ix_source_recovery",
         "ix_pending_entry_reviews",
         "ix_recent_source_intents",
