@@ -24,6 +24,19 @@ from export_forensic_replay import (  # noqa: E402
 )
 
 
+def test_child_index_keeps_only_positions_for_known_entry_links():
+    plans = [
+        SimpleNamespace(evidence={"entry_orders": [{"order_link_id": link}]})
+        for link in ("first", "second")
+    ]
+    history = [
+        {"parentOrderLinkId": link}
+        for link in ("foreign", "second", "first", "foreign", "second")
+    ]
+
+    assert exporter._child_positions(history, plans) == {"first": [2], "second": [1, 4]}
+
+
 def test_mirror_refresh_is_not_a_second_source_comparison():
     original = json.dumps(
         {"mirror_source_side": "LONG", "standard_comparison_plan": {}}

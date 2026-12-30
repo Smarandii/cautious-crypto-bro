@@ -5,7 +5,11 @@ from datetime import (
 )
 from decimal import Decimal
 
+import aiosqlite
+import pytest
+
 from cautious_crypto_bro.domain import (
+    AccountPnlSummary,
     ClosedPnlRecord,
     Side,
 )
@@ -90,6 +94,58 @@ def test_account_pnl_ledger_is_idempotent(
         assert summary.record_count == 2
         assert summary.positive_count == 1
         assert summary.negative_count == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+def test_summary_keeps_one_snapshot_and_decimal_order_across_batches(
+    tmp_path, monkeypatch
+):
+    async def run():
+        store = IntentStore(tmp_path / "state.sqlite3")
+        await store.initialize()
+        start = datetime(2026, 9, 1, tzinfo=UTC)
+        end = datetime(2026, 9, 2, tzinfo=UTC)
+
+        def record(index, value):
+            return ClosedPnlRecord(
+                record_id=str(index),
+                order_id=str(index),
+                symbol="BTCUSDT",
+                position_side=Side.LONG,
+                closed_pnl=Decimal(value),
+                closed_size=Decimal("1"),
+                avg_entry_price=None,
+                avg_exit_price=None,
+                updated_at=end,
+            )
+
+        # Summing the tail separately would round away the fractional amount.
+        values = ["1E+28"] + ["0"] * 5000 + ["-1E+28", "0.125"]
+        await store.upsert_closed_pnl([record(i, v) for i, v in enumerate(values)])
+        assert await store.get_account_pnl_summary() is None
+        await store.mark_account_pnl_synced(history_start_at=start, last_synced_at=end)
+
+        fetchmany = aiosqlite.Cursor.fetchmany
+        corrected = False
+
+        async def fetch_then_correct(cursor, size=None):
+            nonlocal corrected
+            rows = await fetchmany(cursor, size)
+            if not corrected:
+                assert 0 < len(rows) < len(values)
+                await store.upsert_closed_pnl([record(len(values) - 1, "-0.25")])
+                corrected = True
+            return rows
+
+        monkeypatch.setattr(aiosqlite.Cursor, "fetchmany", fetch_then_correct)
+        assert await store.get_account_pnl_summary() == AccountPnlSummary(
+            Decimal("0.125"), len(values), 2, 1, start, end
+        )
+        assert await store.get_account_pnl_summary() == AccountPnlSummary(
+            Decimal("-0.25"), len(values), 1, 2, start, end
+        )
 
     asyncio.run(run())
 

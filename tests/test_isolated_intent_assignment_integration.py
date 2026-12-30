@@ -1,6 +1,7 @@
 """Exercise durable handoff between isolated intake and Demo execution state."""
 
 import asyncio
+import sqlite3
 from dataclasses import replace
 from decimal import Decimal
 from types import SimpleNamespace
@@ -8,6 +9,8 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+from fakes import make_account_state, make_execution_plan
+from pydantic import ValidationError
 from test_remaining_concerns import Exchange, executor_for, make_intent, prepare
 
 from cautious_crypto_bro.approval_bot import ApprovalBot, IntentAction
@@ -170,6 +173,116 @@ def test_settled_reservation_releases_after_restart_when_exchange_is_flat(tmp_pa
             )
             assert outcome.status is IntentStatus.EXECUTED
             assert len(exchange.requests) == request_count
+
+    asyncio.run(run())
+
+
+def test_release_checks_exact_pairs_in_one_worker_read(tmp_path, monkeypatch):
+    async def run():
+        path = tmp_path / "worker.db"
+        worker = IntentStore(path)
+        await worker.initialize_isolated_demo(101)
+        first = make_execution_plan("BTCUSDT")
+        second = make_execution_plan("ETHUSDT")
+        active = make_execution_plan("SOLUSDT")
+        for plan in (first, second, active):
+            await worker.ensure_position_strategy(plan)
+        for plan in (first, second):
+            await worker.set_position_strategy_status(
+                plan.intent_id, StrategyStatus.CLOSED
+            )
+
+        one = (first.intent_id, first.symbol)
+        two = (second.intent_id, second.symbol)
+        reservations = (
+            two,
+            (first.intent_id, second.symbol),
+            (second.intent_id, first.symbol),
+            (active.intent_id, active.symbol),
+            one,
+            (uuid4(), first.symbol),
+            two,
+        )
+        statements = []
+        connect = sqlite3.connect
+
+        def trace(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            db.set_trace_callback(statements.append)
+            return db
+
+        monkeypatch.setattr(sqlite3, "connect", trace)
+        assert await worker.closed_position_strategies(()) == ()
+        assert not statements
+        assert await worker.closed_position_strategies(reservations) == (two, one, two)
+        assert len(statements) == 1
+
+    asyncio.run(run())
+
+
+def test_release_requires_valid_executed_intent_and_fresh_account(tmp_path):
+    async def run():
+        path = tmp_path / "worker.db"
+        worker = IntentStore(path)
+        await worker.initialize_isolated_demo(101)
+        intake = IsolatedDemoIntake(tmp_path / "intake.db")
+        await intake.initialize()
+
+        async def closed_assignment(symbol):
+            plan = make_execution_plan(symbol)
+            intent = make_intent().model_copy(
+                update={"intent_id": plan.intent_id, "symbol": symbol}
+            )
+            assignment = DemoIntentAssignment(101, intent, plan)
+            await intake.assign(assignment)
+            await worker.ensure_position_strategy(plan)
+            await worker.set_position_strategy_status(
+                plan.intent_id, StrategyStatus.CLOSED
+            )
+            return assignment
+
+        await closed_assignment("BTCUSDT")
+        pending = await closed_assignment("ETHUSDT")
+        await worker.import_isolated_intent(pending)
+        retained = await intake.reserved_symbols(101)
+        settled = await closed_assignment("SOLUSDT")
+        await worker.import_isolated_intent(settled)
+        reservations = await intake.reserved_symbols(101)
+        lock = asyncio.Lock()
+        executor = SimpleNamespace(account_state=AsyncMock())
+
+        async def reconcile():
+            await release_settled_reservations(
+                None,
+                intake=intake,
+                uid=101,
+                store=worker,
+                executor=executor,
+                mutation_lock=lock,
+            )
+
+        await reconcile()
+        executor.account_state.assert_not_awaited()
+        await worker.mark_executed(settled.intent.intent_id, ("order",))
+        executor.account_state.side_effect = TradeExecutionError("disconnected")
+        with pytest.raises(TradeExecutionError, match="disconnected"):
+            await reconcile()
+        assert not lock.locked()
+        assert await intake.reserved_symbols(101) == reservations
+
+        executor.account_state.side_effect = None
+        executor.account_state.return_value = make_account_state()
+        await reconcile()
+        assert executor.account_state.await_count == 2
+        assert await intake.reserved_symbols(101) == retained
+
+        async with sqlite_connection(path) as db:
+            await db.execute("UPDATE intents SET payload_json='{}'")
+            await db.commit()
+        with pytest.raises(ValidationError):
+            await reconcile()
+        assert executor.account_state.await_count == 2
+        assert await intake.reserved_symbols(101) == retained
 
     asyncio.run(run())
 

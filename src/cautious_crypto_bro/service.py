@@ -16,6 +16,7 @@ from decimal import Decimal
 from .contract_symbols import BYBIT_CONTRACT_ALIASES
 from .domain import (
     MIRROR_STRATEGY_VERSION,
+    AccountPnlSummary,
     AccountSnapshotDelivery,
     AccountStateSummary,
     ApprovalMode,
@@ -179,7 +180,9 @@ class SignalService:
             try:
                 now = datetime.now(UTC)
                 reconcile_history = now >= next_reconciliation
-                await self._sync_account_pnl(reconcile_history=reconcile_history)
+                await self._sync_account_pnl(
+                    reconcile_history=reconcile_history, include_summary=False
+                )
                 if reconcile_history:
                     next_reconciliation = now + ACCOUNT_PNL_RECONCILE_INTERVAL
             except Exception:
@@ -190,7 +193,8 @@ class SignalService:
         self,
         *,
         reconcile_history: bool = False,
-    ):
+        include_summary: bool = True,
+    ) -> AccountPnlSummary | None:
         now = datetime.now(UTC)
 
         sync_state = await self._store.get_account_pnl_sync_state()
@@ -226,7 +230,9 @@ class SignalService:
             last_synced_at=now,
         )
 
-        return await self._store.get_account_pnl_summary()
+        if include_summary:
+            return await self._store.get_account_pnl_summary()
+        return None
 
     async def recover_auto_execution(self) -> None:
         await self.recovery.recover_auto_execution()

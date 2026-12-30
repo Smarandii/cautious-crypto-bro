@@ -707,6 +707,10 @@ class PositionSupervisorStore(
 ):
     """Everything PositionSupervisor needs from durable storage."""
 
+    async def record_zone_execution_batch(
+        self, executions: Sequence[ZoneExecution]
+    ) -> None: ...
+
 
 class StrategyAlertRepository(Protocol):
     async def get_pending_strategy_alerts(self) -> tuple[PositionStrategy, ...]: ...
