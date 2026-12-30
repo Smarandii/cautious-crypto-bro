@@ -100,32 +100,8 @@ function renderTradeHistory(data, refreshFailed = false) {
   };
   add("h2", "Current settings & reconciled strategy trades");
   const history = data?.trade_history;
-  const asOf = Date.parse(history?.as_of);
-  const age = Date.now() - asOf;
-  const stale =
-    !Number.isFinite(asOf) || age > 30 * 60 * 1000 || age < -5 * 60 * 1000;
-  const freshness = !Number.isFinite(asOf)
-    ? "Coverage time unavailable. "
-    : stale
-      ? "STALE exchange evidence. "
-      : "Recent exchange evidence · ";
-  const status = add(
-    "p",
-    `${refreshFailed ? (data ? "Refresh failed · last available evidence retained. " : "Refresh failed · no current evidence available. ") : ""}${freshness}`,
-  );
+  const status = add("p", tradeStatusText(data, refreshFailed));
   status.setAttribute("role", "status");
-  status.append(
-    document.createTextNode(
-      Number.isFinite(asOf)
-        ? `Coverage through ${new Date(asOf).toISOString()}. `
-        : "",
-    ),
-  );
-  status.append(
-    document.createTextNode(
-      "Refresh every minute; publication cadence 15 minutes. This is not a streaming feed.",
-    ),
-  );
   const risk = data?.risk ?? {};
   const formatters = {};
   const number = (value, digits = 2) => {
@@ -572,7 +548,7 @@ function renderTradeHistory(data, refreshFailed = false) {
   }
   if (!history?.available) {
     add("p", "Trade evidence unavailable. No outcomes inferred.");
-    return;
+    return status;
   }
   if (Array.isArray(data.strategy_performance)) {
     const signed = (value) =>
@@ -627,7 +603,7 @@ function renderTradeHistory(data, refreshFailed = false) {
         ? "No completed trades for this day in the captured trade details."
         : "No terminal-certified trades in this evidence window.",
     );
-    return;
+    return status;
   }
   function tradeTable(trades, parent, caption) {
     const scroll = add("div", "", parent);
@@ -683,15 +659,65 @@ function renderTradeHistory(data, refreshFailed = false) {
     complete,
   );
   tradeTable(rows, complete, "Complete strategy trades · UTC close times");
+  return status;
+}
+
+function tradeStatusText(data, failed) {
+  let text = "";
+  if (failed) {
+    text = data
+      ? "Refresh failed · last available evidence retained. "
+      : "Refresh failed · no current evidence available. ";
+  }
+  const asOf = Date.parse(data?.trade_history?.as_of);
+  if (Number.isFinite(asOf)) {
+    const age = Date.now() - asOf;
+    text += age > 30 * 60 * 1000 || age < -5 * 60 * 1000
+      ? "STALE exchange evidence. "
+      : "Recent exchange evidence · ";
+    text += `Coverage through ${new Date(asOf).toISOString()}. `;
+  } else {
+    text += "Coverage time unavailable. ";
+  }
+  return text + "Refresh every minute; publication cadence 15 minutes. This is not a streaming feed.";
+}
+
+// Corrections can keep their timestamp. JSON.stringify also loses the sign
+// of -0, which the number formatter displays.
+function sameTradeData(a, b) {
+  if (Object.is(a, b)) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every(
+    key => Object.prototype.hasOwnProperty.call(b, key) && sameTradeData(a[key], b[key]),
+  );
 }
 
 let selectedTradeDate;
 let lastTradeFeed;
+let tradeStatus;
+let tradeRefreshFailed = false;
+
+function displayTradeFeed(feed, failed = false) {
+  if (tradeStatus && sameTradeData(feed, lastTradeFeed)) {
+    const text = tradeStatusText(feed, failed);
+    if (tradeStatus.textContent !== text) tradeStatus.textContent = text;
+  } else {
+    // A render can throw after replacing the table. Rebuild on recovery.
+    tradeStatus = undefined;
+    tradeStatus = renderTradeHistory(feed, failed);
+    lastTradeFeed = feed;
+  }
+  tradeRefreshFailed = failed;
+}
+
 window.addEventListener("ccb-balance-day-selected", (event) => {
   const date = event.detail?.date;
   if (typeof date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
+  if (date !== selectedTradeDate) tradeStatus = undefined;
   selectedTradeDate = date;
-  if (lastTradeFeed) renderTradeHistory(lastTradeFeed);
+  if (lastTradeFeed) displayTradeFeed(lastTradeFeed, tradeRefreshFailed);
 });
 let tradeRefreshPending = false;
 async function refreshTradeFeed() {
@@ -705,10 +731,9 @@ async function refreshTradeFeed() {
     if (!response.ok) throw new Error("trade feed unavailable");
     const feed = await response.json();
     if (feed.schema_version !== 1) throw new Error("unsupported trade feed");
-    renderTradeHistory(feed);
-    lastTradeFeed = feed;
+    displayTradeFeed(feed);
   } catch (error) {
-    renderTradeHistory(lastTradeFeed, true);
+    displayTradeFeed(lastTradeFeed, true);
   } finally {
     tradeRefreshPending = false;
   }
