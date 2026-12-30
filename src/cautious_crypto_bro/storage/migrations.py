@@ -6,12 +6,15 @@ from ..domain import StoreError
 from ._connection import sqlite_connection
 from .schema import (
     ENTRY_REVIEW_SCHEMA_SQL,
+    EXECUTED_ACTIONS_INDEX,
     LATEST_SCHEMA_SQL,
     LATEST_SCHEMA_VERSION,
     PENDING_REVIEW_INDEX,
     PLANNING_CANDIDATE_SCHEMA_SQL,
+    RECENT_INTENTS_INDEX,
     RECOVERY_INDEX_SQL,
     RECOVERY_NOTICE_SCHEMA_SQL,
+    SIGNAL_CONTEXT_INDEX_SQL,
     SOURCE_CURSOR_SCHEMA_SQL,
     SOURCE_DECISION_SCHEMA_SQL,
     SOURCE_RECOVERY_INDEX,
@@ -63,6 +66,7 @@ ALTER TABLE zone_orders_v14 RENAME TO zone_orders;
 
 
 ISOLATED_DEMO_SCHEMA_VERSION = 18
+PRIMARY_INDEX_SQL = RECOVERY_INDEX_SQL + SIGNAL_CONTEXT_INDEX_SQL
 
 
 async def initialize_isolated_demo_database(database_path: Path, uid: int) -> None:
@@ -111,15 +115,20 @@ async def initialize_database(database_path: Path) -> None:
         version = int(row[0]) if row is not None else 0
 
         if version == LATEST_SCHEMA_VERSION:
-            # Ordinary reopens need no writer lock. For a partial setup, take
-            # it before the first CREATE so SQLite can wait for other writers.
+            # Reopen without a writer lock. If setup is needed, acquire it
+            # before either CREATE so a competing writer can finish first.
             cursor = await db.execute(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN (?, ?)",
-                (SOURCE_RECOVERY_INDEX, PENDING_REVIEW_INDEX),
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN (?, ?, ?, ?)",
+                (
+                    SOURCE_RECOVERY_INDEX,
+                    PENDING_REVIEW_INDEX,
+                    RECENT_INTENTS_INDEX,
+                    EXECUTED_ACTIONS_INDEX,
+                ),
             )
-            if await cursor.fetchone() != (2,):
+            if await cursor.fetchone() != (4,):
                 await db.executescript(
-                    "BEGIN IMMEDIATE;\n" + RECOVERY_INDEX_SQL + "COMMIT;"
+                    "BEGIN IMMEDIATE;\n" + PRIMARY_INDEX_SQL + "COMMIT;"
                 )
             return
 
@@ -147,7 +156,7 @@ async def initialize_database(database_path: Path) -> None:
                 await db.executescript(
                     "BEGIN IMMEDIATE;\n"
                     + migration_sql
-                    + RECOVERY_INDEX_SQL
+                    + PRIMARY_INDEX_SQL
                     + f"\nPRAGMA user_version = {LATEST_SCHEMA_VERSION};\n"
                 )
                 cursor = await db.execute("PRAGMA foreign_key_check")
@@ -185,7 +194,7 @@ async def initialize_database(database_path: Path) -> None:
             await db.executescript(
                 "BEGIN IMMEDIATE;\n"
                 + LATEST_SCHEMA_SQL
-                + RECOVERY_INDEX_SQL
+                + PRIMARY_INDEX_SQL
                 + f"\nPRAGMA user_version = {LATEST_SCHEMA_VERSION};\n"
                 + "COMMIT;"
             )

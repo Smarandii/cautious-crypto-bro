@@ -2,6 +2,21 @@ from __future__ import annotations
 
 LATEST_SCHEMA_VERSION = 17
 
+# Optional indexes for the primary store only. Existing v17 readers can
+# ignore them. Keep isolated worker and intake schemas unchanged.
+RECENT_INTENTS_INDEX = "ix_recent_source_intents"
+# Leading with status gives SQLite an equality search even after ANALYZE.
+# A time-only key can lose to an approval/status scan and a temporary sort.
+EXECUTED_ACTIONS_INDEX = "ix_executed_actions_status_created"
+SIGNAL_CONTEXT_INDEX_SQL = f"""
+CREATE INDEX IF NOT EXISTS {RECENT_INTENTS_INDEX}
+ON intents(channel_id, created_at DESC)
+WHERE status IN ('PENDING', 'EXECUTING', 'EXECUTED');
+CREATE INDEX IF NOT EXISTS {EXECUTED_ACTIONS_INDEX}
+ON position_actions(status, created_at DESC)
+WHERE status = 'EXECUTED';
+"""
+
 SOURCE_CURSOR_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS source_history_cursors (
     channel_id INTEGER PRIMARY KEY,

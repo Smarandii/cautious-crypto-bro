@@ -145,10 +145,12 @@ def migrate_from(
 
     with sqlite3.connect(database) as db:
         create_legacy_policy(db)
-        # Include the columns used by notice backfill and source recovery.
+        # Columns needed by notice backfill and both primary index groups.
         db.executescript("""
-            CREATE TABLE intents(intent_id TEXT PRIMARY KEY, status TEXT, error TEXT);
-            CREATE TABLE position_actions(action_id TEXT PRIMARY KEY, status TEXT, error TEXT);
+            CREATE TABLE intents(intent_id TEXT PRIMARY KEY, status TEXT, error TEXT,
+                                 channel_id INTEGER, created_at TEXT);
+            CREATE TABLE position_actions(action_id TEXT PRIMARY KEY, status TEXT, error TEXT,
+                                          created_at TEXT);
             CREATE TABLE source_messages(channel_id INTEGER, message_id INTEGER,
                                           status TEXT, updated_at TEXT);
         """)
