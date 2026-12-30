@@ -1,5 +1,6 @@
 import asyncio
 import sqlite3
+import threading
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, tzinfo
@@ -26,8 +27,8 @@ ORIGINAL = ClosedPnlRecord(
 )
 
 
-@pytest.mark.parametrize("cancel", [False, True])
-def test_import_uses_one_snapshot_and_transaction(tmp_path, monkeypatch, cancel):
+@pytest.mark.parametrize("cancel_after", [None, 1, 4_097])
+def test_import_uses_one_snapshot_and_transaction(tmp_path, monkeypatch, cancel_after):
     database = tmp_path / "ledger.db"
     store = IntentStore(database)
     correction = replace(
@@ -42,33 +43,52 @@ def test_import_uses_one_snapshot_and_transaction(tmp_path, monkeypatch, cancel)
         updated_at=datetime.fromisoformat("2026-02-01T17:10:01.123456+05:30"),
     )
     records = [ORIGINAL] * 4_096 + [correction]
+    count = len(records)
 
     async def run():
         await store.initialize()
-        inserted = asyncio.get_running_loop().create_future()
-        resume = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        inserted = asyncio.Event()
+        resume = threading.Event()
         execute = aiosqlite.Connection.executemany
+        delivered = 0
 
         async def pause_after_write(connection, sql, parameters):
-            cursor = await execute(connection, sql, parameters)
-            if not inserted.done():
-                inserted.set_result(connection.total_changes)
-                await resume.wait()
+            def rows():
+                nonlocal delivered
+                for row in parameters:
+                    delivered += 1
+                    yield row
+                    if delivered == (cancel_after or 1):
+                        loop.call_soon_threadsafe(inserted.set)
+                        if not resume.wait(5):
+                            raise TimeoutError("SQLite worker was not released")
+
+            cursor = await execute(connection, sql, rows())
+            # The worker must not need the caller loop to supply another batch.
+            if cancel_after is None:
+                assert delivered == count
             return cursor
 
         monkeypatch.setattr(aiosqlite.Connection, "executemany", pause_after_write)
         with localcontext() as context:
             context.capitals = 0
             task = asyncio.create_task(store.upsert_closed_pnl(records))
-            first_write = await asyncio.wait_for(inserted, timeout=5)
-            assert 0 < first_write < len(records)
-            records.clear()
-            if cancel:
-                task.cancel()
+            try:
+                await asyncio.wait_for(inserted.wait(), timeout=5)
+                records.clear()
+                context.capitals = 1
+                if cancel_after is not None:
+                    task.cancel()
+                    await asyncio.sleep(0)
+                    assert not task.done()
+            finally:
+                resume.set()
+            if cancel_after is not None:
                 with pytest.raises(asyncio.CancelledError):
                     await task
+                assert delivered == cancel_after
             else:
-                resume.set()
                 await task
 
     asyncio.run(run())
@@ -78,7 +98,7 @@ def test_import_uses_one_snapshot_and_transaction(tmp_path, monkeypatch, cancel)
                    avg_entry_price, avg_exit_price, closed_at
             FROM account_closed_pnl
             """).fetchall()
-    if cancel:
+    if cancel_after is not None:
         assert rows == []
     else:
         (row,) = rows

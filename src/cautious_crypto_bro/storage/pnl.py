@@ -1,13 +1,29 @@
 from __future__ import annotations
 
+import asyncio
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextvars import copy_context
 from datetime import datetime
-from decimal import Decimal
-from itertools import batched
+from decimal import Decimal, getcontext, setcontext
+from threading import Event
 
 from ..domain import AccountPnlSummary, AccountPnlSyncState, ClosedPnlRecord, StoreError
 from ._connection import _Store, sqlite_connection
+
+
+def _closed_pnl_parameters(record: ClosedPnlRecord) -> tuple[str | None, ...]:
+    return (
+        record.record_id,
+        record.order_id,
+        record.symbol,
+        record.position_side.value,
+        str(record.closed_pnl),
+        str(record.closed_size),
+        str(record.avg_entry_price) if record.avg_entry_price is not None else None,
+        str(record.avg_exit_price) if record.avg_exit_price is not None else None,
+        record.updated_at.isoformat(),
+    )
 
 
 class PnlRepositoryImpl(_Store):
@@ -57,32 +73,26 @@ class PnlRepositoryImpl(_Store):
                     synced_at =
                         CURRENT_TIMESTAMP
                 """
-            # Snapshot mutable inputs before yielding. Format each batch in the
-            # caller's decimal context, not on the SQLite worker thread.
-            rows = (
-                (
-                    record.record_id,
-                    record.order_id,
-                    record.symbol,
-                    record.position_side.value,
-                    str(record.closed_pnl),
-                    str(record.closed_size),
-                    (
-                        str(record.avg_entry_price)
-                        if record.avg_entry_price is not None
-                        else None
-                    ),
-                    (
-                        str(record.avg_exit_price)
-                        if record.avg_exit_price is not None
-                        else None
-                    ),
-                    record.updated_at.isoformat(),
-                )
-                for record in tuple(records)
-            )
-            for batch in batched(rows, 1_024):
-                await db.executemany(sql, batch)
+            # SQLite consumes the iterator on its worker. Copy the mutable
+            # decimal context too, so formatting stays stable throughout.
+            snapshot = tuple(records)
+            context = copy_context()
+            context.run(setcontext, getcontext().copy())
+            cancelled = Event()
+
+            def rows() -> Iterator[tuple[str | None, ...]]:
+                for record in snapshot:
+                    if cancelled.is_set():
+                        return
+                    yield context.run(_closed_pnl_parameters, record)
+
+            # Keep the writer independent of event-loop scheduling between rows.
+            try:
+                await db.executemany(sql, rows())
+            except asyncio.CancelledError:
+                # Cancelling the await leaves SQLite running until it drains.
+                cancelled.set()
+                raise
 
             await db.commit()
 
