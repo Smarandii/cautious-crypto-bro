@@ -13,6 +13,7 @@ from aiogram.types import BotFullInfo, Chat, Message, Update, User
 from test_manual_lifecycle_smoke import TelegramTransport
 
 from cautious_crypto_bro.approval_bot import ApprovalBot
+from cautious_crypto_bro.domain import StoreError
 from cautious_crypto_bro.storage import IntentStore
 
 pytestmark = pytest.mark.integration
@@ -239,6 +240,61 @@ def test_attention_paginates_all_quarantine_types_without_mutation(tmp_path):
             assert snapshot(database) == before
         finally:
             await bot.close()
+
+    asyncio.run(run())
+
+
+def test_attention_keeps_all_modes_and_tied_records_in_page_order(tmp_path):
+    async def run():
+        database = tmp_path / "state.db"
+        store = IntentStore(database)
+        await store.initialize()
+        seed(database, 10)
+        with sqlite3.connect(database) as db:
+            db.execute(
+                "UPDATE intents SET approval_mode = 'LEGACY' WHERE message_id = 2"
+            )
+            db.execute(
+                "UPDATE intents SET approval_mode = 'SKIPPED' WHERE message_id = 10"
+            )
+            db.execute("UPDATE position_actions SET approval_mode = 'AUTO'")
+            db.execute(
+                "UPDATE position_actions SET approval_mode = 'LEGACY' WHERE message_id = 3"
+            )
+            db.execute("ANALYZE")
+        # All records have the same timestamp. The page boundary splits entries.
+        first = await store.get_operator_attention(limit=3, offset=0)
+        rest = await store.get_operator_attention(limit=7, offset=3)
+        assert [(row.kind, row.record_id.int) for row in first + rest] == [
+            ("action", 3),
+            ("action", 7),
+            ("entry", 2),
+            ("entry", 6),
+            ("entry", 10),
+            ("strategy", 1),
+            ("strategy", 4),
+            ("strategy", 5),
+            ("strategy", 8),
+            ("strategy", 9),
+        ]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("table", ["intents", "position_actions"])
+def test_attention_only_reads_payloads_of_uncertain_records(tmp_path, table):
+    async def run():
+        database = tmp_path / "state.db"
+        store = IntentStore(database)
+        await store.initialize()
+        seed(database, 3)
+        with sqlite3.connect(database) as db:
+            db.execute(f"UPDATE {table} SET status = 'EXECUTED', payload_json = 'bad'")
+        assert len(await store.get_operator_attention(limit=6, offset=0)) == 2
+        with sqlite3.connect(database) as db:
+            db.execute(f"UPDATE {table} SET status = 'UNCERTAIN'")
+        with pytest.raises(StoreError, match="malformed JSON"):
+            await store.get_operator_attention(limit=6, offset=0)
 
     asyncio.run(run())
 
