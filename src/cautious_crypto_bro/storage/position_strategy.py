@@ -20,6 +20,29 @@ class PositionStrategyRepositoryImpl(_Store):
         )
         return row is not None
 
+    async def closed_position_strategies(
+        self, candidates: tuple[tuple[UUID, str], ...]
+    ) -> tuple[tuple[UUID, str], ...]:
+        if not candidates:
+            return ()
+
+        # Array indices preserve intake order and duplicates across legacy databases.
+        pairs = [(str(strategy_id), symbol) for strategy_id, symbol in candidates]
+        rows = await self._fetch(
+            """
+            SELECT candidate.key
+            FROM json_each(?) AS candidate
+            JOIN position_strategies AS s
+              ON s.strategy_id = json_extract(candidate.value, '$[0]')
+             AND s.symbol = json_extract(candidate.value, '$[1]')
+            WHERE s.status = ?
+            ORDER BY candidate.key
+            """,
+            (json.dumps(pairs), StrategyStatus.CLOSED.value),
+            many=True,
+        )
+        return tuple(candidates[index] for (index,) in rows)
+
     async def ensure_position_strategy(
         self,
         plan: ExecutionPlan,
