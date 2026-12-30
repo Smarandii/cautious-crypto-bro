@@ -5,9 +5,11 @@ import json
 import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
+import aiosqlite
 import pytest
 from telethon.errors import AuthKeyUnregisteredError
 from test_remaining_concerns import executor_for
@@ -49,6 +51,7 @@ def reader(monkeypatch, client, store, handler, *, channels=(CHANNEL,)):
         startup_lookback_hours=5,
         load_history_cursor=store.get_source_history_cursor,
         save_history_cursor=store.save_source_history_cursor,
+        checkpoint_completed_history=store.checkpoint_completed_history,
         source_completed=store.source_completed,
         source_failed=store.source_failed,
         retry_message_ids=lambda channel: store.get_retryable_source_message_ids(
@@ -261,6 +264,203 @@ def test_cursor_commit_failure_retries_completed_post_without_redelivery(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("fault", [None, "cancel", "write", "trigger"])
+def test_live_burst_checkpoints_once_and_survives_interruption(
+    tmp_path, monkeypatch, fault
+):
+    async def run():
+        path = tmp_path / "state.sqlite3"
+        store = IntentStore(path)
+        await store.initialize()
+        await store.save_source_history_cursor(CHANNEL, 1)
+        client = FakeTelegramClient([])
+        seen = []
+
+        async def receive(post):
+            seen.append(post.source.message_id)
+            token = await store.claim_source(post.source, lease_seconds=300)
+            assert await store.mark_source_completed(post.source, token)
+
+        source = reader(monkeypatch, client, store, receive)
+        await source.start()
+        client.messages = [message(i) for i in (2, 3, 4)]
+        for item in [*reversed(client.messages), client.messages[0]]:
+            item.chat = client.entity
+            await client.handlers[1](SimpleNamespace(message=item))
+        assert await store.get_source_history_cursor(CHANNEL) == 1
+        if fault == "trigger":
+            with closing(sqlite3.connect(path)) as db:
+                db.execute(
+                    "CREATE TRIGGER fail_cursor BEFORE UPDATE ON source_history_cursors "
+                    "WHEN NEW.message_id=3 BEGIN SELECT RAISE(ABORT,'cursor failure'); END"
+                )
+
+        commits = 0
+        commit = aiosqlite.Connection.commit
+
+        async def checkpoint(db):
+            nonlocal commits
+            commits += 1
+            if fault == "cancel":
+                raise asyncio.CancelledError
+            if fault == "write":
+                raise sqlite3.OperationalError("cursor failure")
+            await commit(db)
+
+        with patch.object(aiosqlite.Connection, "commit", checkpoint):
+            if fault == "cancel":
+                with pytest.raises(asyncio.CancelledError):
+                    await source.poll_once()
+            else:
+                await source.poll_once()
+        assert commits == 1
+        assert bool(source.read_warnings()) == (fault in {"trigger", "write"})
+        expected = {None: 4, "trigger": 2, "cancel": 1, "write": 1}[fault]
+        assert await store.get_source_history_cursor(CHANNEL) == expected
+        if fault == "trigger":
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("DROP TRIGGER fail_cursor")
+        await reader(monkeypatch, client, IntentStore(path), receive).start()
+        assert await store.get_source_history_cursor(CHANNEL) == 4
+        assert seen == [4, 3, 2]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("custom", ["duplicate", "index", "check"])
+def test_custom_store_cannot_hide_intermediate_failure(tmp_path, monkeypatch, custom):
+    async def run():
+        path = tmp_path / "state.sqlite3"
+        store = IntentStore(path)
+        await store.initialize()
+        await store.save_source_history_cursor(CHANNEL, 1)
+        with closing(sqlite3.connect(path)) as db:
+            if custom == "duplicate":
+                db.executescript(
+                    "ALTER TABLE source_messages RENAME TO originals;"
+                    "CREATE TABLE source_messages AS SELECT * FROM originals;"
+                    "DROP TABLE originals;"
+                )
+                db.execute(
+                    "INSERT INTO source_messages(channel_id,message_id,status,updated_at) "
+                    "VALUES (?,2,'PROCESSING',CURRENT_TIMESTAMP)",
+                    (CHANNEL,),
+                )
+            elif custom == "index":
+                db.execute(
+                    "INSERT INTO source_history_cursors(channel_id,message_id) VALUES (?,2)",
+                    (CHANNEL - 1,),
+                )
+                db.execute(
+                    "CREATE UNIQUE INDEX one_cursor ON source_history_cursors(message_id)"
+                )
+            else:
+                db.execute(
+                    "ALTER TABLE source_history_cursors ADD COLUMN extra INTEGER CHECK(message_id != 2)"
+                )
+            db.executemany(
+                "INSERT INTO source_messages(channel_id,message_id,payload_json,status,updated_at) "
+                "VALUES (?,?,'{}','COMPLETED',CURRENT_TIMESTAMP)",
+                [(CHANNEL, 2), (CHANNEL, 3)],
+            )
+            db.commit()
+        await store.initialize()
+
+        async def receive(post):
+            await store.claim_source(post.source, lease_seconds=300)
+
+        source = reader(
+            monkeypatch, FakeTelegramClient([message(2), message(3)]), store, receive
+        )
+        await source.start()
+        error = "OperationalError" if custom == "duplicate" else "IntegrityError"
+        assert source.read_warnings() == (f"{CHANNEL}: {error}",)
+        assert await store.get_source_history_cursor(CHANNEL) == 1
+
+    asyncio.run(run())
+
+
+def test_completed_page_needs_exact_channel_and_message_before_advancing(
+    tmp_path, monkeypatch
+):
+    async def run():
+        path = tmp_path / "state.sqlite3"
+        store = IntentStore(path)
+        await store.initialize()
+        await store.save_source_history_cursor(CHANNEL, 1)
+        with closing(sqlite3.connect(path)) as db:
+            db.executemany(
+                "INSERT INTO source_messages(channel_id,message_id,payload_json) VALUES (?,?,'{}')",
+                [(CHANNEL, 2), (CHANNEL - 1, 3), (CHANNEL, 4), (CHANNEL, 5)],
+            )
+            db.commit()
+        missing = message(3, image=b"chart")
+        client = FakeTelegramClient([message(2), missing, message(5)])
+        handler = AsyncMock()
+        source = reader(monkeypatch, client, store, handler)
+        with patch.object(missing, "download_media", side_effect=ConnectionError):
+            await source.start()
+        assert source.read_warnings()
+        assert await store.get_source_history_cursor(CHANNEL) == 2
+        handler.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_new_post_reaches_handler_while_an_unrelated_writer_is_busy(
+    tmp_path, monkeypatch
+):
+    async def run():
+        path = tmp_path / "state.sqlite3"
+        store = IntentStore(path)
+        await store.initialize()
+        await store.save_source_history_cursor(CHANNEL, 1)
+        client = FakeTelegramClient([message(2), message(3)])
+        with closing(sqlite3.connect(path)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+
+            async def receive(post):
+                writer.rollback()
+                token = await store.claim_source(post.source, lease_seconds=300)
+                assert await store.mark_source_completed(post.source, token)
+
+            source = reader(monkeypatch, client, store, receive)
+            await source.start()
+            assert not source.read_warnings()
+            assert await store.get_source_history_cursor(CHANNEL) == 3
+
+    asyncio.run(run())
+
+
+def test_completed_tail_still_resolves_an_earlier_album_head(tmp_path, monkeypatch):
+    async def run():
+        store = IntentStore(tmp_path / "state.sqlite3")
+        await store.initialize()
+        await store.save_source_history_cursor(CHANNEL, 1)
+        head = message(2, image=b"first", group=99, hours=1)
+        tail = message(3, image=b"second", group=99, hours=1)
+        client = FakeTelegramClient([tail, message(4)])
+        for item in client.messages:
+            post = await telegram_source.telegram_messages_to_post(
+                [item], chat=client.entity
+            )
+            token = await store.claim_source(post.source, lease_seconds=300)
+            assert await store.mark_source_completed(post.source, token)
+        seen = []
+
+        async def receive(post):
+            seen.append((post.source.message_id, len(post.images)))
+            token = await store.claim_source(post.source, lease_seconds=300)
+            assert await store.mark_source_completed(post.source, token)
+
+        with patch.object(client, "get_messages", return_value=[head, tail]):
+            await reader(monkeypatch, client, store, receive).start()
+        assert seen == [(2, 2)]
+        assert await store.get_source_history_cursor(CHANNEL) == 4
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
 def test_fresh_entry_keeps_automatic_policy(tmp_path, monkeypatch, side):
     async def run():
@@ -434,6 +634,13 @@ def test_schema15_upgrade_preserves_source_and_trade_state(tmp_path):
                 "SELECT count(*) FROM source_history_cursors"
             ).fetchone() == (0,)
             assert not db.execute("PRAGMA foreign_key_check").fetchall()
+            db.executemany(
+                "INSERT INTO source_messages(channel_id,message_id,payload_json) VALUES (?,?,'{}')",
+                [(CHANNEL, 2), (CHANNEL, 3)],
+            )
+            db.commit()
+        assert await store.checkpoint_completed_history(CHANNEL, (2, 3))
+        assert await store.get_source_history_cursor(CHANNEL) == 3
 
     asyncio.run(run())
 

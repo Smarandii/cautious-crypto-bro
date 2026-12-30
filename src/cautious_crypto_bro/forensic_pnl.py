@@ -6,6 +6,7 @@ import json
 import random
 import statistics
 import zipfile
+from bisect import bisect_right
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -522,6 +523,29 @@ def _position_windows(positions: list[dict]) -> dict[str, list[dict]]:
     return by_symbol
 
 
+def _position_at(positions: list[dict], timestamp: int) -> dict | None:
+    # Each window ends at the next start. With tied starts only the last
+    # window can contain the timestamp, even if an earlier side matches.
+    index = bisect_right(positions, timestamp, key=lambda p: p["start"])
+    return positions[index - 1] if index else None
+
+
+def _unique_owned_positions(
+    by_symbol: dict[str, list[dict]],
+) -> dict[tuple[str, str, str], dict | None]:
+    unique: dict[tuple[str, str, str], dict | None] = {}
+    for symbol, positions in by_symbol.items():
+        for position in positions:
+            owner, side = position["intent_id"], position["side"]
+            # Only strings can match the order's owner and closing side.
+            if not isinstance(owner, str) or not isinstance(side, str):
+                continue
+            key = (symbol, owner, side)
+            # Multiple candidates require the same time fallback as no match.
+            unique[key] = None if key in unique else position
+    return unique
+
+
 def _assign_closed_pnl(
     by_symbol: dict[str, list[dict]],
     closed_pnl: list[dict],
@@ -530,6 +554,9 @@ def _assign_closed_pnl(
 ) -> None:
     owned_order_ids = owned_order_ids or {}
     probe_order_ids = probe_order_ids or set()
+    positions_by_owner = (
+        _unique_owned_positions(by_symbol) if owned_order_ids and closed_pnl else {}
+    )
     for row in closed_pnl:
         symbol = str(row.get("symbol") or "").upper()
         side = position_side(str(row.get("side") or ""))
@@ -538,29 +565,12 @@ def _assign_closed_pnl(
         if closer and closer in probe_order_ids:
             # Untracked probe/rehearsal dust never attributes to an app position.
             continue
-        attributed = None
         owner = owned_order_ids.get(closer) if closer else None
-        if owner:
-            candidates = [
-                position
-                for position in by_symbol.get(symbol, [])
-                if position["intent_id"] == owner and position["side"] == side
-            ]
-            if len(candidates) == 1:
-                attributed = candidates[0]
+        attributed = positions_by_owner.get((symbol, owner, side)) if owner else None
         if attributed is None:
-            matches = [
-                position
-                for position in by_symbol.get(symbol, [])
-                if position["side"] == side
-                and position["start"] <= timestamp < position["end"]
-            ]
-            if len(matches) != 1:
-                if len(matches) > 1:
-                    for position in matches:
-                        position["ambiguous_rows"] += 1
+            attributed = _position_at(by_symbol.get(symbol, []), timestamp)
+            if attributed is None or attributed["side"] != side:
                 continue
-            attributed = matches[0]
             if (
                 attributed.get("strategy_version") == MIRROR_STRATEGY_VERSION
                 or attributed.get("attempt_status", "EXECUTED") != "EXECUTED"
@@ -584,19 +594,16 @@ def _assign_funding(by_symbol: dict[str, list[dict]], settlements: list[dict]) -
             continue
         symbol = str(row.get("symbol") or "").upper()
         timestamp = int(row.get("transactionTime") or 0)
-        matches = [
-            position
-            for position in by_symbol.get(symbol, [])
-            if position["start"] <= timestamp < position["end"]
-            # A partial close can still accrue funding, including the 1%
-            # residual allowed by the report's completion tolerance.
-            and (
-                position["closed_qty"] < position["entry_qty"]
-                or timestamp <= position["closed_at"]
-            )
-        ]
-        if len(matches) == 1:
-            matches[0]["funding"] += float(row.get("funding") or 0)
+        position = _position_at(by_symbol.get(symbol, []), timestamp)
+        if position is None:
+            continue
+        # A partial close can still accrue funding, including the 1%
+        # residual allowed by the report's completion tolerance.
+        if (
+            position["closed_qty"] < position["entry_qty"]
+            or timestamp <= position["closed_at"]
+        ):
+            position["funding"] += float(row.get("funding") or 0)
 
 
 def _finish_positions(positions: list[dict]) -> None:

@@ -2,12 +2,21 @@
 
 import asyncio
 import sqlite3
+from contextlib import closing
 from importlib import import_module
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from test_remaining_concerns import Exchange, executor_for, prepare, source, state_for
+from pydantic import ValidationError
+from test_remaining_concerns import (
+    Exchange,
+    executor_for,
+    make_intent,
+    prepare,
+    source,
+    state_for,
+)
 from test_workflow_integration import ModelTransport, workflow
 
 from cautious_crypto_bro.domain import (
@@ -34,8 +43,8 @@ async def executing_records(database, exchange, executor):
     return store, intent, action
 
 
-async def executing_action(store, message_id):
-    action = PositionActionIntent(
+def make_action(message_id):
+    return PositionActionIntent(
         source=source(message_id=message_id),
         symbol="BTCUSDT",
         action=PositionActionType.CLOSE,
@@ -43,12 +52,168 @@ async def executing_action(store, message_id):
         summary="Lifecycle action",
         confidence=1,
     )
+
+
+async def executing_action(store, message_id):
+    action = make_action(message_id)
     claim = await store.claim_source(action.source, lease_seconds=300)
     await store.create_signal_batch_and_complete_source((), (action,), claim)
     await store.claim_position_action_for_execution(
         action.action_id, 1, expected_approval_mode=ApprovalMode.MANUAL
     )
     return action
+
+
+def test_trigger_records_interruption_once_and_clean_restart_writes_nothing(tmp_path):
+    async def run():
+        database = tmp_path / "state.db"
+        store = IntentStore(database)
+        await store.initialize()
+        action = await executing_action(store, 2)
+        with closing(sqlite3.connect(database)) as db:
+            db.executescript(
+                """
+                CREATE TABLE audit(status TEXT);
+                CREATE TRIGGER record_change AFTER UPDATE ON position_actions
+                BEGIN INSERT INTO audit VALUES (NEW.status); END;
+                """
+            )
+            assert await store.quarantine_interrupted_executions() == (
+                (),
+                (action.action_id,),
+            )
+            assert db.execute("SELECT status FROM audit").fetchall() == [("UNCERTAIN",)]
+            version = db.execute("PRAGMA data_version").fetchone()
+            assert await store.quarantine_interrupted_executions() == ((), ())
+            assert db.execute("PRAGMA data_version").fetchone() == version
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "DROP TABLE manual_deliveries",
+        "DROP TABLE interrupted_execution_notices",
+        "ALTER TABLE intents RENAME COLUMN intent_id TO missing_id",
+        "ALTER TABLE position_actions RENAME COLUMN payload_json TO missing_payload",
+        "ALTER TABLE manual_deliveries RENAME TO saved; "
+        "CREATE VIEW manual_deliveries AS SELECT * FROM saved",
+        "ALTER TABLE interrupted_execution_notices RENAME TO saved; "
+        "CREATE VIEW interrupted_execution_notices AS SELECT * FROM saved",
+        "ALTER TABLE intents RENAME COLUMN error TO old_error; "
+        "ALTER TABLE intents ADD COLUMN error TEXT GENERATED ALWAYS AS (old_error)",
+        "ALTER TABLE position_actions RENAME COLUMN error TO old_error; "
+        "ALTER TABLE position_actions ADD COLUMN error TEXT GENERATED ALWAYS AS (old_error)",
+    ],
+)
+def test_empty_quarantine_rejects_broken_recovery_schema(tmp_path, damage):
+    database = tmp_path / "state.db"
+    store = IntentStore(database)
+    asyncio.run(store.initialize())
+    with closing(sqlite3.connect(database)) as db:
+        db.executescript(damage)
+    with pytest.raises(
+        sqlite3.OperationalError, match="no such|cannot modify|generated"
+    ):
+        asyncio.run(store.quarantine_interrupted_executions())
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        "INSERT ON manual_deliveries",
+        "INSERT ON interrupted_execution_notices",
+        "UPDATE ON intents",
+        "UPDATE ON position_actions",
+    ],
+)
+def test_empty_quarantine_surfaces_stale_recovery_trigger(tmp_path, event):
+    database = tmp_path / "state.db"
+    store = IntentStore(database)
+    asyncio.run(store.initialize())
+    with closing(sqlite3.connect(database)) as db:
+        db.execute(
+            f"CREATE TRIGGER broken AFTER {event} "
+            "BEGIN INSERT INTO missing_audit_table VALUES (1); END"
+        )
+    with pytest.raises(sqlite3.OperationalError, match="missing_audit_table"):
+        asyncio.run(store.quarantine_interrupted_executions())
+
+
+@pytest.mark.parametrize("kind", ["OPEN", "ACTION"])
+@pytest.mark.parametrize("mode", [*ApprovalMode, "LEGACY"])
+def test_quarantine_sees_execution_committed_while_waiting_for_writer(
+    tmp_path, monkeypatch, kind, mode
+):
+    async def run():
+        database = tmp_path / "state.db"
+        store = IntentStore(database)
+        await store.initialize()
+        if kind == "OPEN":
+            record = make_intent()
+            table, column, key = "intents", "intent_id", record.intent_id
+            expected = ((key,), ())
+        else:
+            record = make_action(2)
+            table, column, key = "position_actions", "action_id", record.action_id
+            expected = ((), (key,))
+
+        connect = sqlite3.connect
+        loop = asyncio.get_running_loop()
+        acquiring = asyncio.Event()
+
+        def trace(sql):
+            if sql.startswith("BEGIN"):
+                loop.call_soon_threadsafe(acquiring.set)
+
+        def monitored_connect(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            db.set_trace_callback(trace)
+            return db
+
+        with closing(connect(database)) as writer:
+            writer.execute(
+                f"INSERT INTO {table} ({column}, channel_id, message_id, payload_json, "
+                "status, approval_mode, created_at, updated_at) VALUES "
+                "(?, 1, 2, ?, 'EXECUTING', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+                (str(key), record.model_dump_json(), mode),
+            )
+            monkeypatch.setattr(sqlite3, "connect", monitored_connect)
+            task = asyncio.create_task(store.quarantine_interrupted_executions())
+            try:
+                await asyncio.wait_for(acquiring.wait(), timeout=3)
+            finally:
+                writer.commit()
+            assert await task == expected
+            assert await store.pending_recovery_notices() == expected
+            assert writer.execute(f"SELECT status FROM {table}").fetchall() == [
+                ("UNCERTAIN",)
+            ]
+            assert writer.execute("SELECT kind FROM manual_deliveries").fetchall() == (
+                [(kind,)] if mode == "AUTO" else []
+            )
+
+    asyncio.run(run())
+
+
+def test_malformed_executing_action_cannot_be_treated_as_clean_restart(tmp_path):
+    async def run():
+        database = tmp_path / "state.db"
+        store = IntentStore(database)
+        await store.initialize()
+        await executing_action(store, 2)
+        with closing(sqlite3.connect(database)) as db:
+            db.execute("UPDATE position_actions SET payload_json='{'")
+            db.commit()
+            with pytest.raises(ValidationError):
+                await store.quarantine_interrupted_executions()
+            assert db.execute("SELECT status FROM position_actions").fetchone() == (
+                "EXECUTING",
+            )
+            assert await store.pending_recovery_notices() == ((), ())
+
+    asyncio.run(run())
 
 
 def test_failed_warning_survives_restart_and_success_is_acknowledged(

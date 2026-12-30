@@ -132,7 +132,7 @@ def export_feed(settings: PublisherSettings, bundle: Path, output: Path) -> None
                 settings.publisher_work_dir / BENCHMARK_CACHE_FILENAME,
                 api_key=access.bybit_api_key,
                 database_path=settings.database_path,
-                retained_wallet=retained_balance_history(
+                retained_wallet=lambda: retained_balance_history(
                     settings.publisher_work_dir / BALANCE_CACHE_FILENAME,
                     api_key=access.bybit_api_key,
                     database_path=settings.database_path,

@@ -6,12 +6,14 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
 from forensic_fixture import settled_entry_fixture
 
+from cautious_crypto_bro import dashboard_feed
 from cautious_crypto_bro.dashboard_metrics import (
     public_strategy_performance,
     public_trade_history,
@@ -153,10 +155,14 @@ def test_public_history_preserves_unknown_and_unavailable_values():
         public_trade_history([], available=True, limit=0)
 
 
-@pytest.mark.parametrize("budget", [1800, 20])
-def test_export_trims_oldest_details_to_byte_budget(tmp_path, monkeypatch, budget):
-    from cautious_crypto_bro import dashboard_feed
+@pytest.fixture
+def trade_export(tmp_path, monkeypatch):
+    class Clock:
+        @staticmethod
+        def now(tz):
+            return datetime(2026, 1, 1, tzinfo=tz)
 
+    monkeypatch.setattr(trade_exporter, "datetime", Clock)
     positions = [
         {
             "complete": True,
@@ -174,14 +180,16 @@ def test_export_trims_oldest_details_to_byte_budget(tmp_path, monkeypatch, budge
         lambda _, strategy_version=2: positions if strategy_version == 2 else [],
     )
     monkeypatch.setattr(trade_exporter, "forensic_as_of", lambda _: None)
-    monkeypatch.setattr(dashboard_feed, "MAX_PUBLIC_FEED_BYTES", budget)
     with closing(sqlite3.connect(":memory:")) as db:
         db.execute("CREATE TABLE execution_policy(id INTEGER, risk_per_trade_pct REAL)")
-        if budget == 20:
-            with pytest.raises(ValueError, match="budget"):
-                build_trade_feed(db, tmp_path / "unused.zip", {})
-            return
-        feed = build_trade_feed(db, tmp_path / "unused.zip", {})
+        yield db, tmp_path / "unused.zip", positions
+
+
+def test_export_trims_oldest_details_to_byte_budget(trade_export, monkeypatch):
+    db, bundle, _ = trade_export
+    budget = 1800
+    monkeypatch.setattr(dashboard_feed, "MAX_PUBLIC_FEED_BYTES", budget)
+    feed = build_trade_feed(db, bundle, {})
     history = feed["trade_history"]
     assert 0 < len(history["rows"]) < 30
     assert history["total_completed"] == 30
@@ -192,6 +200,39 @@ def test_export_trims_oldest_details_to_byte_budget(tmp_path, monkeypatch, budge
     assert feed["strategy_performance"][0]["completed_trades"] == 30
     assert feed["strategy_performance"][0]["net_pnl_usdt"] == 465
     assert feed["strategy_performance"][1]["expectancy_usdt"] is None
+
+
+def test_export_keeps_largest_prefix_at_exact_byte_limits(trade_export, monkeypatch):
+    db, bundle, _ = trade_export
+    full = build_trade_feed(db, bundle, {})
+    history = full["trade_history"]
+    assert history["limit"] == 100
+    for keep in range(30, -1, -1):
+        expected = {
+            **history,
+            "rows": history["rows"][:keep],
+            "omitted_count": 30 - keep,
+            "limit": 100 if keep == 30 else max(1, keep),
+        }
+        feed = {**full, "trade_history": expected}
+        budget = len(json.dumps(feed).encode())
+        monkeypatch.setattr(dashboard_feed, "MAX_PUBLIC_FEED_BYTES", budget)
+        assert build_trade_feed(db, bundle, {}) == feed
+        monkeypatch.setattr(dashboard_feed, "MAX_PUBLIC_FEED_BYTES", budget - 1)
+        if keep:
+            smaller = build_trade_feed(db, bundle, {})["trade_history"]
+            assert smaller["rows"] == history["rows"][: keep - 1]
+        else:
+            with pytest.raises(ValueError, match="exceeds dispatch payload budget"):
+                build_trade_feed(db, bundle, {})
+
+
+def test_export_rejects_invalid_oldest_trade_before_trimming(trade_export, monkeypatch):
+    db, bundle, positions = trade_export
+    positions[0]["entry_qty"] = -1
+    monkeypatch.setattr(dashboard_feed, "MAX_PUBLIC_FEED_BYTES", 1800)
+    with pytest.raises(ValueError, match="Negative public feed quantity or risk"):
+        build_trade_feed(db, bundle, {})
 
 
 def test_public_history_combines_strategies_without_mixing_standard_cohorts(

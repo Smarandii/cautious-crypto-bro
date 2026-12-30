@@ -31,11 +31,26 @@ class RecoveryRepositoryImpl(SharedRepositoryMixin, _Store):
         async with sqlite_connection(self._database_path) as db:
             await db.execute("BEGIN IMMEDIATE")
             try:
+                # Check both status indexes under the writer lock before reading
+                # payloads. An interrupted execution matters in any approval mode.
+                cursor = await db.execute(
+                    """
+                    SELECT 1 FROM intents WHERE status = ?
+                    UNION ALL
+                    SELECT 1 FROM position_actions WHERE status = ?
+                    LIMIT 1
+                    """,
+                    (IntentStatus.EXECUTING.value, IntentStatus.EXECUTING.value),
+                )
+                # Bind the result so SQLite can skip table scans on a clean restart
+                # while still preparing the recovery writes and their triggers.
+                has_executions = await cursor.fetchone() is not None
+
                 # Action symbols must be captured before status transitions,
                 # in the same transaction as the strategy quarantine.
                 cursor = await db.execute(
-                    "SELECT payload_json FROM position_actions WHERE status = ?",
-                    (IntentStatus.EXECUTING.value,),
+                    "SELECT payload_json FROM position_actions WHERE ? AND status = ?",
+                    (has_executions, IntentStatus.EXECUTING.value),
                 )
                 action_symbols = {
                     action.symbol
@@ -49,12 +64,14 @@ class RecoveryRepositoryImpl(SharedRepositoryMixin, _Store):
                     db,
                     table="intents",
                     id_column="intent_id",
+                    has_executions=has_executions,
                     error=error,
                 )
                 action_ids = await self._quarantine_executing_records(
                     db,
                     table="position_actions",
                     id_column="action_id",
+                    has_executions=has_executions,
                     error=error,
                 )
 
