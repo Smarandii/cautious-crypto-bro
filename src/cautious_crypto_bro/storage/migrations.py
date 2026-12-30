@@ -116,7 +116,7 @@ async def initialize_database(database_path: Path) -> None:
 
         if version == LATEST_SCHEMA_VERSION:
             # Reopen without a writer lock. If setup is needed, acquire it
-            # before either CREATE so a competing writer can finish first.
+            # before the first CREATE so a competing writer can finish first.
             cursor = await db.execute(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN (?, ?, ?, ?)",
                 (

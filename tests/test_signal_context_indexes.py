@@ -163,32 +163,43 @@ def test_recent_context_skips_history_and_preserves_tied_limit(
     asyncio.run(run())
 
 
-def test_context_setup_is_atomic_and_ordinary_reopen_needs_no_writer(tmp_path):
+@pytest.mark.parametrize("version", [16, 17])
+def test_recovery_and_context_indexes_install_atomically(tmp_path, version):
+    expected = {
+        "ix_source_recovery",
+        "ix_pending_entry_reviews",
+        "ix_recent_source_intents",
+        "ix_executed_actions_status_created",
+    }
+
+    def installed(db):
+        rows = db.execute("SELECT name FROM sqlite_master WHERE type='index'")
+        return expected.intersection(name for (name,) in rows)
+
     async def run():
         path = tmp_path / "state.db"
         store = IntentStore(path)
         with closing(sqlite3.connect(path)) as db:
             db.executescript(LATEST_SCHEMA_SQL)
-            db.execute("PRAGMA user_version=17")
-            # Force the second CREATE to fail on a populated schema.
+            if version == 16:
+                db.execute("DROP TABLE entry_reviews")
+            db.execute(f"PRAGMA user_version={version}")
+            # Fail the last CREATE after the recovery indexes have been built.
             db.execute("CREATE TABLE ix_executed_actions_status_created(id)")
             with pytest.raises(
                 sqlite3.OperationalError, match="ix_executed_actions_status_created"
             ):
                 await store.initialize()
-            assert (
-                db.execute(
-                    "SELECT 1 FROM sqlite_master WHERE name='ix_recent_source_intents'"
-                ).fetchone()
-                is None
-            )
+            assert not installed(db)
+            assert db.execute("PRAGMA user_version").fetchone() == (version,)
             db.execute("DROP TABLE ix_executed_actions_status_created")
             await store.initialize()
+            assert installed(db) == expected
+            db.execute("DROP INDEX ix_pending_entry_reviews")
             db.execute("DROP INDEX ix_executed_actions_status_created")
             await store.initialize()
-            assert db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_executed_actions_status_created'"
-            ).fetchone() == (1,)
+            assert installed(db) == expected
+            # A fully installed store must reopen while another writer is active.
             db.execute("BEGIN IMMEDIATE")
             await store.initialize()
 
