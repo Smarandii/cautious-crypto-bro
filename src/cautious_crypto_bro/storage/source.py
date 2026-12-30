@@ -25,7 +25,12 @@ from .isolated_intake import (
     insert_assignment,
 )
 from .position_action import CONTRACT_REVIEW_PREFIX, ROUTING_SKIP_PREFIX
-from .schema import LATEST_SCHEMA_VERSION
+from .schema import LATEST_SCHEMA_VERSION, SOURCE_CURSOR_SCHEMA_SQL
+
+# SQLite omits IF NOT EXISTS and the final semicolon in sqlite_master.
+_CURSOR_TABLE_SQL = (
+    SOURCE_CURSOR_SCHEMA_SQL.replace("IF NOT EXISTS ", "").strip().removesuffix(";")
+)
 
 SAVE_HISTORY_CURSOR = """
 INSERT INTO source_history_cursors(channel_id,message_id) VALUES (?,?)
@@ -67,27 +72,31 @@ class SourceRepositoryImpl(_Store):
                 if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_BUSY:
                     return False
                 raise
-            # A custom cursor trigger may depend on every intermediate write.
-            custom = await db.execute_fetchall(
+            # Custom constraints, indexes and triggers can reject an intermediate write.
+            objects = await db.execute_fetchall(
                 """
-                SELECT 1 FROM sqlite_master
-                WHERE type IN ('view', 'trigger')
-                  AND tbl_name COLLATE NOCASE IN ('source_messages', 'source_history_cursors')
-                LIMIT 1
+                SELECT type, sql FROM sqlite_master
+                WHERE tbl_name COLLATE NOCASE = 'source_history_cursors'
+                   OR (tbl_name COLLATE NOCASE = 'source_messages' AND type IN ('view', 'trigger'))
                 """
             )
-            if custom:
+            if list(objects) != [("table", _CURSOR_TABLE_SQL)]:
                 return False
             placeholders = ",".join("?" for _ in message_ids)
             rows = await db.execute_fetchall(
                 f"""
-                SELECT message_id FROM source_messages
-                WHERE channel_id = ? AND status COLLATE BINARY = 'COMPLETED'
-                  AND message_id IN ({placeholders})
+                SELECT message_id, status FROM source_messages
+                WHERE channel_id = ? AND message_id IN ({placeholders})
                 """,
                 (channel_id, *message_ids),
             )
-            if {row[0] for row in rows} != set(message_ids):
+            # Require exactly one completed row per ID, even on a damaged store.
+            remaining = set(message_ids)
+            for message_id, status in rows:
+                if status != "COMPLETED" or message_id not in remaining:
+                    return False
+                remaining.remove(message_id)
+            if remaining:
                 return False
             await db.execute(SAVE_HISTORY_CURSOR, (channel_id, max(message_ids)))
             await db.commit()

@@ -327,6 +327,59 @@ def test_live_burst_checkpoints_once_and_survives_interruption(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("custom", ["duplicate", "index", "check"])
+def test_custom_store_cannot_hide_intermediate_failure(tmp_path, monkeypatch, custom):
+    async def run():
+        path = tmp_path / "state.sqlite3"
+        store = IntentStore(path)
+        await store.initialize()
+        await store.save_source_history_cursor(CHANNEL, 1)
+        with closing(sqlite3.connect(path)) as db:
+            if custom == "duplicate":
+                db.executescript(
+                    "ALTER TABLE source_messages RENAME TO originals;"
+                    "CREATE TABLE source_messages AS SELECT * FROM originals;"
+                    "DROP TABLE originals;"
+                )
+                db.execute(
+                    "INSERT INTO source_messages(channel_id,message_id,status,updated_at) "
+                    "VALUES (?,2,'PROCESSING',CURRENT_TIMESTAMP)",
+                    (CHANNEL,),
+                )
+            elif custom == "index":
+                db.execute(
+                    "INSERT INTO source_history_cursors(channel_id,message_id) VALUES (?,2)",
+                    (CHANNEL - 1,),
+                )
+                db.execute(
+                    "CREATE UNIQUE INDEX one_cursor ON source_history_cursors(message_id)"
+                )
+            else:
+                db.execute(
+                    "ALTER TABLE source_history_cursors ADD COLUMN extra INTEGER CHECK(message_id != 2)"
+                )
+            db.executemany(
+                "INSERT INTO source_messages(channel_id,message_id,payload_json,status,updated_at) "
+                "VALUES (?,?,'{}','COMPLETED',CURRENT_TIMESTAMP)",
+                [(CHANNEL, 2), (CHANNEL, 3)],
+            )
+            db.commit()
+        await store.initialize()
+
+        async def receive(post):
+            await store.claim_source(post.source, lease_seconds=300)
+
+        source = reader(
+            monkeypatch, FakeTelegramClient([message(2), message(3)]), store, receive
+        )
+        await source.start()
+        error = "OperationalError" if custom == "duplicate" else "IntegrityError"
+        assert source.read_warnings() == (f"{CHANNEL}: {error}",)
+        assert await store.get_source_history_cursor(CHANNEL) == 1
+
+    asyncio.run(run())
+
+
 def test_completed_page_needs_exact_channel_and_message_before_advancing(
     tmp_path, monkeypatch
 ):
@@ -581,6 +634,13 @@ def test_schema15_upgrade_preserves_source_and_trade_state(tmp_path):
                 "SELECT count(*) FROM source_history_cursors"
             ).fetchone() == (0,)
             assert not db.execute("PRAGMA foreign_key_check").fetchall()
+            db.executemany(
+                "INSERT INTO source_messages(channel_id,message_id,payload_json) VALUES (?,?,'{}')",
+                [(CHANNEL, 2), (CHANNEL, 3)],
+            )
+            db.commit()
+        assert await store.checkpoint_completed_history(CHANNEL, (2, 3))
+        assert await store.get_source_history_cursor(CHANNEL) == 3
 
     asyncio.run(run())
 
