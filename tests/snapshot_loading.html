@@ -1,0 +1,97 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Offline historical snapshot regression</title>
+<output>Running…</output>
+<template>
+  <section id="trade-history"></section>
+  <p id="snapshot-status">Waiting</p>
+  <div id="metric-profit-factor"><span class="provenance"></span><h3></h3><p></p></div>
+  <div id="metric-average-win">
+    <span class="provenance"></span><strong></strong><h3></h3><p></p><footer></footer>
+  </div>
+  <span id="count-signals">Unknown</span>
+  <span id="count-intents"></span><span id="count-plans"></span>
+  <span id="count-actions"></span><span id="count-strategies"></span>
+</template>
+<script>
+  const output = document.querySelector("output");
+  const check = (condition, label) => { if (!condition) throw Error(label); };
+  const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+  const snapshot = signals => ({generated_at: "2000-01-01T00:00:00Z", funnel: {signals}});
+
+  // Open locally. Each case runs the dashboard from startup in a fresh document.
+  async function run(first, json, scriptEvent = "load") {
+    const frame = document.createElement("iframe");
+    document.body.append(frame);
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    doc.body.append(document.querySelector("template").content.cloneNode(true));
+    const status = doc.querySelector("#snapshot-status");
+    let updates = 0;
+    new MutationObserver(records => updates += records.length).observe(status, {childList: true});
+    const count = () => doc.querySelector("#count-signals").textContent;
+    const errors = [];
+    win.addEventListener("unhandledrejection", event => errors.push(event.reason));
+    win.addEventListener("error", event => errors.push(event.message));
+    const scripts = [];
+    doc.head.appendChild = script => scripts.push(script);
+    const requests = [];
+    let finishJson;
+    win.fetch = url => {
+      requests.push(url);
+      if (url === "trades.json") return Promise.resolve(new Response(null, {status: 503}));
+      return new Promise((resolve, reject) => {
+        finishJson = () => {
+          if (json === "drop") return reject(Error("disconnected"));
+          const body = json === "broken" ? "{" : JSON.stringify(snapshot(22));
+          resolve({ok: true, json: async () => JSON.parse(body)});
+        };
+      });
+    };
+    const main = doc.createElement("script");
+    main.src = "../docs/script.js";
+    await new Promise((resolve, reject) => {
+      main.onload = resolve;
+      main.onerror = () => reject(Error("dashboard script missing"));
+      doc.body.append(main);
+    });
+    check(requests.includes("data.json"), "JSON blocked on the fallback");
+    check(doc.querySelector("#trade-history [role=status]"), "trade feed blocked on history");
+    check(scripts.length === 1 && scripts[0].src.endsWith("/data.js"), "one fallback");
+    const finishScript = () => {
+      if (scriptEvent === "load") win.DASHBOARD_DATA = snapshot(11);
+      scripts[0].dispatchEvent(new Event(scriptEvent));
+    };
+    const jsonFirst = first === "json";
+    if (jsonFirst) finishJson();
+    else finishScript();
+    await tick();
+    if (jsonFirst && json === "ok") check(count() === "22", "JSON must render immediately");
+    else check(status.textContent === "Waiting", "premature snapshot or failure");
+    if (jsonFirst) finishScript();
+    else finishJson();
+    await tick();
+    if (json === "ok") {
+      check(count() === "22" && status.textContent.startsWith("STALE historical"), "JSON precedence");
+    } else if (scriptEvent === "error") {
+      check(count() === "Unknown" && status.textContent.includes("unavailable"), "both unavailable");
+    } else {
+      check(count() === "11" && status.textContent.startsWith("Snapshot refresh failed"), "fallback warning");
+    }
+    check(updates === 1, "one snapshot render");
+    check(requests.sort().join() === "data.json,trades.json", "one request per feed");
+    check(!errors.length, errors.join());
+    frame.remove();
+  }
+
+  (async () => {
+    await run("json", "ok");
+    await run("script", "ok");
+    await run("script", "ok", "error");
+    await run("json", "ok", "error");
+    await run("json", "drop");
+    await run("script", "broken");
+    await run("json", "drop", "error");
+    output.textContent = "PASS";
+  })().catch(error => output.textContent = "FAIL " + error);
+</script>
