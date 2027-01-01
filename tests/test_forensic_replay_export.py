@@ -3,6 +3,7 @@
 import json
 import sqlite3
 import sys
+import zipfile
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
@@ -222,15 +223,11 @@ def test_terminal_transaction_compatibility_does_not_accept_malformed_pages(
         client.close()
 
 
-@pytest.mark.parametrize("skip_candles", [False, True])
-@pytest.mark.parametrize("explicit_access", [False, True])
-def test_export_bundle_uses_supported_private_page_sizes(
-    tmp_path, monkeypatch, skip_candles, explicit_access
-) -> None:
+@pytest.fixture
+def export_database(tmp_path):
     database_path = tmp_path / "state.sqlite3"
     now = datetime.now(UTC)
-    timestamp = int(now.timestamp() * 1000)
-    with sqlite3.connect(database_path) as database:
+    with closing(sqlite3.connect(database_path)) as database, database:
         database.executescript(
             """
             CREATE TABLE execution_plans (
@@ -265,7 +262,87 @@ def test_export_bundle_uses_supported_private_page_sizes(
             "INSERT INTO intents VALUES (?,?,?,?)",
             ("intent-1", "EXECUTED", "AUTO", "{}"),
         )
+    return database_path, int(now.timestamp() * 1000)
 
+
+@pytest.mark.parametrize("owned", [True, False])
+def test_export_probe_ids_respect_strategy_and_action_prefixes(
+    tmp_path, monkeypatch, export_database, owned
+):
+    database_path, timestamp = export_database
+    if owned:
+        with closing(sqlite3.connect(database_path)) as db, db:
+            db.execute(
+                "CREATE TABLE position_strategies(strategy_id TEXT, status TEXT)"
+            )
+            db.execute(
+                "INSERT INTO position_strategies VALUES (?, 'CLOSED')",
+                ("abcdef01-2345-6789-abcd-ef0123456789",),
+            )
+            db.execute(
+                "INSERT INTO position_actions(payload_json) VALUES (?)",
+                (json.dumps({"action_id": "ba987654-3210-fedc-ba98-76543210fedc"}),),
+            )
+
+    strategy = "ccb-v2-abcdef0123456789abcd-"
+    action = "ccb-action-ba9876543210fedcba987654"
+    links = [
+        ("zone", "ccb-zone-test"),
+        ("strategy", strategy + "t1r2"),
+        ("strategy-only", strategy),
+        ("separator", strategy[:-1] + "_e1"),
+        ("foreign-strategy", strategy[:-2] + "0-e1"),
+        ("short", "ccb-v2-a"),
+        ("case", strategy.replace("abc", "ABC")),
+        ("unrelated", "CCB-v2-untracked"),
+        ("action", action),
+        ("suffix", action + "extra"),
+        ("truncated", action[:-1]),
+        ("foreign-action", action[:-1] + "0"),
+        ("recovery", "ccb-recover-test"),
+        ("zone", "ccb-zone-test"),
+    ]
+    executions = [
+        {"orderId": "entry-1", "execType": "Trade", "execTime": str(timestamp)},
+        *[{"orderId": key, "orderLinkId": link} for key, link in links],
+    ]
+    exchange = SimpleNamespace(
+        sync_clock=lambda: None,
+        close=lambda: None,
+        paginate_private_list=lambda path, _: (
+            executions if path == "/v5/execution/list" else []
+        ),
+    )
+    monkeypatch.setattr(exporter, "BybitClient", lambda **kwargs: exchange)
+    bundle = tmp_path / "links.zip"
+    exporter.export_bundle(
+        bundle,
+        skip_market_candles=True,
+        access=exporter.ForensicAccess(database_path, "dummy", "dummy"),
+    )
+    with zipfile.ZipFile(bundle) as archive:
+        result = json.loads(archive.read("forensic/analysis/probe_order_ids.jsonl"))
+    expected = [
+        "case",
+        "foreign-action",
+        "foreign-strategy",
+        "recovery",
+        "separator",
+        "short",
+        "truncated",
+        "zone",
+    ]
+    if not owned:
+        expected.extend(["action", "strategy", "strategy-only", "suffix"])
+    assert result == {"probe_order_ids": sorted(expected)}
+
+
+@pytest.mark.parametrize("skip_candles", [False, True])
+@pytest.mark.parametrize("explicit_access", [False, True])
+def test_export_bundle_uses_supported_private_page_sizes(
+    tmp_path, monkeypatch, skip_candles, explicit_access, export_database
+) -> None:
+    database_path, timestamp = export_database
     pages = {
         "/v5/execution/list": (
             100,

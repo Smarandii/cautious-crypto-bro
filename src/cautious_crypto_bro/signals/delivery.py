@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Protocol
 from uuid import UUID
 
 from ..domain import (
     AccountPnlSummary,
+    AccountSnapshotDelivery,
     AccountStateSummary,
     ExecutionPlan,
     IntentExecutionOutcome,
@@ -66,6 +68,25 @@ class SignalDelivery:
         self._approval_bot = approval_bot
         self._lifecycle_max_age_seconds = lifecycle_max_age_seconds
         self._isolated_intake = isolated_intake
+
+    async def dispatch_snapshot(
+        self,
+        *,
+        state: AccountStateSummary | None,
+        state_error: str | None,
+        has_manual: bool,
+    ) -> AccountSnapshotDelivery:
+        # Manual cards share the pre-dispatch view, even after an AUTO sibling.
+        # AUTO outcomes fetch their own fresh preview after execution.
+        if has_manual:
+            pnl, pnl_error = await self.stored_account_pnl()
+        else:
+            # Honor cancellation queued at persistence before execution is shielded.
+            await asyncio.sleep(0)
+            pnl = pnl_error = None
+        return AccountSnapshotDelivery(
+            state=state, state_error=state_error, pnl=pnl, pnl_error=pnl_error
+        )
 
     async def manual(
         self,

@@ -35,6 +35,8 @@ WINDOW = timedelta(days=7)
 KLINE_CHUNK_MS = 1_000 * 60_000
 MARKET_CANDLE_LOOKBACK_MINUTES = 240
 MARKET_CANDLE_LOOKBACK_MS = MARKET_CANDLE_LOOKBACK_MINUTES * 60_000
+_STRATEGY_PREFIX_LENGTH = len("ccb-v2-") + 20 + len("-")
+_ACTION_PREFIX_LENGTH = len("ccb-action-") + 24
 
 
 @dataclass(frozen=True)
@@ -671,10 +673,11 @@ def export_bundle(
     def _probe_link(link: str) -> bool:
         if link.startswith(("ccb-zone-", "ccb-recover-")):
             return True
+        # All owned prefixes in a family have the same width. Ignore any suffix.
         if link.startswith("ccb-v2-"):
-            return not any(link.startswith(prefix) for prefix in own_strategy_prefixes)
+            return link[:_STRATEGY_PREFIX_LENGTH] not in own_strategy_prefixes
         if link.startswith("ccb-action-"):
-            return not any(link.startswith(prefix) for prefix in own_action_prefixes)
+            return link[:_ACTION_PREFIX_LENGTH] not in own_action_prefixes
         return False
 
     probe_order_ids = sorted(
