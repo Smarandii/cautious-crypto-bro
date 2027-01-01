@@ -109,16 +109,12 @@ class QueuedOpenExecution:
                 )
                 continue
             # Once transferred, existing execution/uncertain-outcome recovery owns it.
-            pnl, pnl_error = await self.delivery.stored_account_pnl()
-            await self.dispatch(
-                [(recovered, plan)],
-                snapshot=AccountSnapshotDelivery(
-                    state=context.account_state,
-                    state_error=context.account_state_error,
-                    pnl=pnl,
-                    pnl_error=pnl_error,
-                ),
+            snapshot = await self.delivery.dispatch_snapshot(
+                state=context.account_state,
+                state_error=context.account_state_error,
+                has_manual=recovered.approval_mode is ApprovalMode.MANUAL,
             )
+            await self.dispatch([(recovered, plan)], snapshot=snapshot)
 
     async def _recover_transferred(self) -> None:
         for intent_id in await self._store.pending_transferred_auto_candidates():

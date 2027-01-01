@@ -302,12 +302,16 @@ class SignalService:
         if not finalized:
             return
 
-        account_pnl, account_pnl_error = await self.delivery.stored_account_pnl()
-        snapshot = AccountSnapshotDelivery(
+        has_manual = any(
+            intent.approval_mode is ApprovalMode.MANUAL for intent, _ in batch.planned
+        ) or any(
+            action.approval_mode is ApprovalMode.MANUAL
+            for action in batch.position_actions
+        )
+        snapshot = await self.delivery.dispatch_snapshot(
             state=batch.account_state,
             state_error=batch.account_state_error,
-            pnl=account_pnl,
-            pnl_error=account_pnl_error,
+            has_manual=has_manual,
         )
         await self.queued_opens.dispatch(
             batch.planned,

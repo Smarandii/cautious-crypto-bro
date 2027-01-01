@@ -1,7 +1,9 @@
 """Accounting stays independent of trading; only external transports are fake."""
 
 import asyncio
+import json
 import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from threading import Event
@@ -18,6 +20,7 @@ from cautious_crypto_bro.domain import (
     IncomingPost,
     TradeExecutionError,
 )
+from cautious_crypto_bro.llm_provider import LLMResponse
 from cautious_crypto_bro.storage import IntentStore
 
 pytestmark = pytest.mark.integration
@@ -114,12 +117,19 @@ def model():
     return provider
 
 
-@pytest.mark.parametrize("kind", ["open", "close", "manual"])
+@pytest.mark.parametrize("kind", ["open", "close", "manual", "skipped", "retry"])
 def test_signal_and_result_preview_do_not_fetch_accounting_history(tmp_path, kind):
     async def run():
-        store = IntentStore(tmp_path / "state.db")
-        await store.initialize()
         exchange = AccountingExchange()
+        orders_present_at_read = []
+
+        class ObservedStore(IntentStore):
+            async def get_account_pnl_summary(self):
+                orders_present_at_read.append(bool(exchange.orders))
+                return await super().get_account_pnl_summary()
+
+        store = ObservedStore(tmp_path / "state.db")
+        await store.initialize()
         if kind == "close":
             exchange.size, exchange.stop = Decimal("1"), Decimal("90")
         with executor_for(exchange) as executor:
@@ -130,10 +140,25 @@ def test_signal_and_result_preview_do_not_fetch_accounting_history(tmp_path, kin
             sender = AsyncMock()
             try:
                 with patch.object(bot._bot, "send_message", new=sender):
-                    await service.on_message(signal(kind))
+                    if kind == "retry":
+                        with patch.object(
+                            executor, "market_context", side_effect=ConnectionError
+                        ):
+                            await service.on_message(signal("open"))
+                        assert not orders_present_at_read and not exchange.orders
+                        await service.queued_opens.recover()
+                    else:
+                        await service.on_message(
+                            signal("close" if kind == "skipped" else kind)
+                        )
                 assert exchange.history_calls == 0, (
                     f"{kind} performed {exchange.history_calls} history requests on the signal path"
                 )
+                if kind == "skipped":
+                    assert not orders_present_at_read and not exchange.orders
+                    sender.assert_not_awaited()
+                    return
+                assert orders_present_at_read == [kind != "manual"]
                 assert sender.await_count >= 2
                 if kind == "manual":
                     assert exchange.size == 0 and not exchange.orders
@@ -143,7 +168,104 @@ def test_signal_and_result_preview_do_not_fetch_accounting_history(tmp_path, kin
                         "AUTO-EXECUTED" in c.kwargs["text"]
                         for c in sender.call_args_list
                     )
-                    assert exchange.size > 0 if kind == "open" else exchange.size == 0
+                    assert exchange.size == 0 if kind == "close" else exchange.size > 0
+            finally:
+                await bot.close()
+
+    asyncio.run(run())
+
+
+def test_mixed_batch_keeps_manual_snapshot_from_before_auto_execution(tmp_path):
+    class MixedModel(ModelTransport):
+        async def complete(self, request):
+            response = await super().complete(request)
+            payload = json.loads(response.content)
+            payload["position_actions"] = [
+                {
+                    "symbol": "ETHUSDT",
+                    "action": "CANCEL_ENTRIES",
+                    "summary": "Cancel ETHUSDT limit entries",
+                    "confidence": 1,
+                }
+            ]
+            return LLMResponse(json.dumps(payload))
+
+    async def run():
+        database = tmp_path / "state.db"
+        store = IntentStore(database)
+        await store.initialize()
+        now = datetime.now(UTC)
+        await store.mark_account_pnl_synced(history_start_at=now, last_synced_at=now)
+        # A ledger correction arrives between dispatch and the AUTO outcome.
+        with closing(sqlite3.connect(database)) as db:
+            db.execute("""
+                CREATE TRIGGER correction AFTER UPDATE OF status ON intents
+                WHEN NEW.status = 'EXECUTED' BEGIN
+                    INSERT INTO account_closed_pnl(
+                        record_id,order_id,symbol,position_side,closed_pnl,closed_size,closed_at
+                    ) VALUES('1','1','BTCUSDT','LONG','22','1',CURRENT_TIMESTAMP);
+                END
+            """)
+        provider = MixedModel()
+        provider.fail_image_once = False
+        post = IncomingPost(
+            source=source(
+                "Enter BTCUSDT LONG at market. Cancel ETHUSDT limit entries."
+            ),
+            images=signal("open").images,
+        )
+        with executor_for(AccountingExchange()) as executor:
+            service, bot, _ = workflow(
+                store, executor, provider, mode=AutoApprovalMode.OPEN_ONLY
+            )
+            try:
+                with patch.object(bot._bot, "send_message", new=AsyncMock()) as send:
+                    await service.on_message(post)
+                after, outcome, before, card = [
+                    c.kwargs["text"] for c in send.call_args_list
+                ]
+                assert "1 realized record(s)" in after and "AUTO-EXECUTED" in outcome
+                assert "0 realized record(s)" in before and "ETHUSDT" in card
+            finally:
+                await bot.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+def test_cancellation_after_persistence_precedes_auto_execution(tmp_path, recovery):
+    async def run():
+        store = IntentStore(tmp_path / "state.db")
+        await store.initialize()
+        exchange = AccountingExchange()
+        with executor_for(exchange) as executor:
+            service, bot, _ = workflow(store, executor, model())
+            try:
+                if recovery:
+                    with patch.object(
+                        executor, "market_context", side_effect=ConnectionError
+                    ):
+                        await service.on_message(signal("open"))
+                    operation = service.queued_opens.recover()
+                    method = "transfer_planning_candidate"
+                else:
+                    operation = service.on_message(signal("open"))
+                    method = "create_signal_batch_and_complete_source"
+                persist = getattr(store, method)
+
+                async def persist_then_cancel(*args, **kwargs):
+                    result = await persist(*args, **kwargs)
+                    asyncio.get_running_loop().call_soon(asyncio.current_task().cancel)
+                    return result
+
+                with (
+                    patch.object(store, method, persist_then_cancel),
+                    patch.object(bot._bot, "send_message", new=AsyncMock()),
+                    pytest.raises(asyncio.CancelledError),
+                ):
+                    await asyncio.create_task(operation)
+                assert not exchange.orders
+                assert len(await store.get_pending_auto_intent_ids()) == 1
             finally:
                 await bot.close()
 

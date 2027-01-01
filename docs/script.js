@@ -6,7 +6,7 @@ const metrics = {
   historicalRisk: document.querySelector("#metric-historical-risk"),
 };
 
-async function hydrateLiveData() {
+async function hydrateLiveData(bundledSnapshot) {
   const status = document.querySelector("#snapshot-status");
   let fallback = false;
   try {
@@ -19,7 +19,7 @@ async function hydrateLiveData() {
       if (!response.ok) throw new Error("snapshot unavailable");
       data = await response.json();
     } catch (error) {
-      data = window.DASHBOARD_DATA;
+      data = await bundledSnapshot;
       if (!data) throw error;
       fallback = true;
     }
@@ -1048,9 +1048,13 @@ function renderOperations(data) {
   document.querySelector("#funnel").before(section);
 }
 refreshTradeFeed();
-const dataScript = document.createElement("script");
-dataScript.src = "data.js";
-dataScript.onload = hydrateLiveData;
-dataScript.onerror = hydrateLiveData;
-document.head.appendChild(dataScript);
+// Start both loads now. Only a failed JSON refresh needs to wait for the bundle.
+const bundledSnapshot = new Promise((resolve, reject) => {
+  const script = document.createElement("script");
+  script.src = "data.js";
+  script.onload = () => resolve(window.DASHBOARD_DATA);
+  script.onerror = reject;
+  document.head.appendChild(script);
+}).catch(() => null);
+hydrateLiveData(bundledSnapshot);
 setInterval(refreshTradeFeed, 60000);
