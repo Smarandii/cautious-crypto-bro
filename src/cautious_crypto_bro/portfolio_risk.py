@@ -109,14 +109,7 @@ def open_stop_risk_usdt(
                 f"{order.symbol} entry order does not match its plan"
             )
 
-        entry_name = order.order_link_id.rsplit("-", 1)[-1].upper()
-        planned_order = next(
-            (item for item in plan.entry_orders if item.name.upper() == entry_name),
-            None,
-        )
-        entry_price = order.price or (
-            planned_order.reference_price if planned_order is not None else None
-        )
+        entry_price = order.price or _planned_entry_price(plan, order.order_link_id)
         if entry_price is None:
             raise PortfolioRiskUnavailable(
                 f"{order.symbol} entry order has no measurable price"
@@ -125,6 +118,14 @@ def open_stop_risk_usdt(
         total += order.remaining_quantity * abs(entry_price - plan.stop_loss)
 
     return total
+
+
+def _planned_entry_price(plan: ExecutionPlan, link_id: str) -> Decimal | None:
+    entry_name = link_id.rsplit("-", 1)[-1].upper()
+    for item in plan.entry_orders:
+        if item.name.upper() == entry_name:
+            return item.reference_price
+    return None
 
 
 def _matches_entry_link(plan: ExecutionPlan, link_id: str) -> bool:

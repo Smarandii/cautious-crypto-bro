@@ -18,7 +18,10 @@ from cautious_crypto_bro.domain import (
     StrategyStatus,
 )
 from cautious_crypto_bro.execution import ExecutionPlanner
-from cautious_crypto_bro.portfolio_risk import open_stop_risk_usdt
+from cautious_crypto_bro.portfolio_risk import (
+    PortfolioRiskUnavailable,
+    open_stop_risk_usdt,
+)
 from cautious_crypto_bro.position_supervisor import PositionSupervisor
 from cautious_crypto_bro.storage import IntentStore
 from cautious_crypto_bro.zone_ledger import zone_group_id
@@ -271,9 +274,30 @@ def test_child_market_price_fallback_uses_frozen_logical_reference(tmp_path):
                 open_orders=tuple(replace(o, price=None) for o in account.open_orders),
             )
             active = await store.get_active_position_strategies()
-            assert open_stop_risk_usdt(account, active) == open_stop_risk_usdt(
-                without_prices, active
+            risk = open_stop_risk_usdt(account, active)
+            assert open_stop_risk_usdt(without_prices, active) == risk
+
+            first, second, *rest = account.open_orders
+            mixed = replace(
+                account,
+                open_orders=(
+                    replace(first, price=first.price + 1),
+                    replace(second, price=Decimal("0")),
+                    *(replace(order, price=None) for order in rest),
+                ),
             )
+            assert open_stop_risk_usdt(mixed, active) == risk + first.remaining_quantity
+
+            unknown = replace(
+                first, order_link_id=first.order_link_id + "x", price=None
+            )
+            with pytest.raises(PortfolioRiskUnavailable, match="no measurable price"):
+                open_stop_risk_usdt(replace(account, open_orders=(unknown,)), active)
+            wrong_symbol = replace(first, symbol="ETHUSDT")
+            with pytest.raises(PortfolioRiskUnavailable, match="does not match"):
+                open_stop_risk_usdt(
+                    replace(account, open_orders=(wrong_symbol,)), active
+                )
 
     asyncio.run(run())
 
